@@ -16,12 +16,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::fileversion::VersionInfo;
-use crate::{json, profile, update};
+use crate::{github, json, profile};
 
-/// Deceive's release list on GitHub (it has far fewer than 100 releases).
-const RELEASES: &str = "https://api.github.com/repos/molenzwiebel/Deceive/releases?per_page=100";
-/// The most the release list may be (it is about 130 KB).
-const MAX_RELEASES: u64 = 2 * 1024 * 1024;
 /// The most a Deceive program may be (1.18.0 is 1.8 MB).
 const MAX_EXE: u64 = 64 * 1024 * 1024;
 
@@ -101,7 +97,7 @@ pub fn verify(exe: &Path, sha256: &str) -> Result<Held, Unusable> {
     if size > MAX_EXE || file.read_to_end(&mut bytes).is_err() {
         return Err(Unusable::Changed);
     }
-    let found = update::sha256(&bytes).map(|h| update::hex(&h));
+    let found = github::sha256(&bytes).map(|h| github::hex(&h));
     if found.as_deref() != Some(sha256) {
         return Err(Unusable::Changed);
     }
@@ -116,7 +112,7 @@ fn read_deceive(chosen: &Path) -> Option<(&std::ffi::OsStr, Vec<u8>, String)> {
         && is_deceive_product(chosen);
     let name = chosen.file_name().filter(|_| is_program)?;
     let bytes = read_limited(chosen)?;
-    let sha256 = update::hex(&update::sha256(&bytes)?);
+    let sha256 = github::hex(&github::sha256(&bytes)?);
     Some((name, bytes, sha256))
 }
 
@@ -132,7 +128,7 @@ fn read_limited(path: &Path) -> Option<Vec<u8>> {
 pub fn official_digests() -> Result<Vec<String>, String> {
     let body = match profile::deceive_releases() {
         Some(file) => std::fs::read(file).map_err(|_| OFFLINE)?,
-        None => update::github_api(RELEASES, MAX_RELEASES).map_err(|_| OFFLINE)?,
+        None => github::deceive_releases().map_err(|_| OFFLINE)?,
     };
     let text = String::from_utf8(body).map_err(|_| OFFLINE)?;
     let releases = json::parse(&text).ok_or(OFFLINE)?;
@@ -162,7 +158,7 @@ pub fn official_digests() -> Result<Vec<String>, String> {
 
 /// The program's version ("1.18.0"), from its version information: major, minor and build.
 pub fn version(exe: &Path) -> Option<String> {
-    update::file_version(exe).filter(|v| *v != update::Version(0, 0, 0)).map(|v| v.to_string())
+    github::file_version(exe).filter(|v| *v != github::Version(0, 0, 0)).map(|v| v.to_string())
 }
 
 /// The program's version information gives "Deceive" as its product name, in any of its languages.

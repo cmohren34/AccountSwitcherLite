@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::gfx::{self, Paint};
-use crate::panel::{self, Account, Act, View};
+use crate::panel::{self, Account, Act, ShopPage, View};
 use crate::{form, App, Fx, Win, WM_ACCESS_NOTIFY};
 
 fn scale_of(hwnd: HWND) -> f32 {
@@ -187,6 +187,7 @@ pub fn load(app: &mut App) {
         .into_iter()
         .map(|a| Account {
             known: a.record.is_some(),
+            peak: a.peak,
             rank: a.record.and_then(|r| r.rank),
             solo: a.league.as_ref().and_then(|l| l.solo),
             tft: a.league.and_then(|l| l.tft),
@@ -211,6 +212,8 @@ pub fn load(app: &mut App) {
 /// the top. Every page change goes through here.
 pub fn go(app: &mut App, view: View, focus: Option<Act>) {
     app.ui.view = view;
+    // The Shop page reads the shop afresh each time: someone else may have signed in since.
+    app.ui.shop = ShopPage::Loading;
     app.ui.menu = None;
     app.ui.error = None;
     app.ui.focus = focus;
@@ -228,9 +231,6 @@ pub fn show(app: &mut App) {
         app.ui.error = app.pending_error.take();
     } else if app.ui.focused_field().is_none() {
         app.ui.focus = Some(Act::Field(0));
-    }
-    if app.ui.updates == panel::Updates::UpToDate {
-        app.ui.updates = panel::Updates::Idle;
     }
     app.ui.hover = None;
     app.ui.menu = None;

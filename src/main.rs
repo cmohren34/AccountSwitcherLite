@@ -3,8 +3,7 @@
 //! left to the user.
 //!
 //! This file holds the app state, what each control does and the window procedures. The tray
-//! icon, the flyout window, the add/edit form, the colours and self-updates have modules of
-//! their own.
+//! icon, the flyout window, the add/edit form and the colours have modules of their own.
 //!
 //! Handlers change the app state and queue what Windows must do (`Fx`); the queue runs once the
 //! state is released. Windows often answers those calls by sending more messages straight back
@@ -13,8 +12,6 @@
 #![windows_subsystem = "windows"]
 
 mod accessibility;
-#[cfg(debug_assertions)]
-mod film;
 mod flyout;
 mod form;
 mod gfx;
@@ -24,7 +21,6 @@ mod pick;
 mod shots;
 mod theme;
 mod tray;
-mod updating;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -34,7 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use accountswitcher::creds::Store;
-use accountswitcher::{accounts, deceive, install, prefs, procs, profile, rank, riot, switch, update};
+use accountswitcher::{accounts, deceive, prefs, profile, rank, riot, shop, switch};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
@@ -42,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, SetBkColor, SetTextColor, Va
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -55,7 +51,7 @@ use windows::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use gfx::{Gfx, Theme};
-use panel::{Act, Menu, Ui, Updates, View, ACCENTS, APPEARANCES};
+use panel::{Act, Menu, ShopPage, Ui, View, ACCENTS, APPEARANCES};
 use tray::{NIN_KEYSELECT, WM_TRAY};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -64,7 +60,7 @@ const WM_DONE: u32 = WM_APP + 2;
 const WM_SHOW_PANEL: u32 = WM_APP + 3;
 /// Posted after a change so accessibility clients hear about it once the state is settled.
 pub const WM_ACCESS_NOTIFY: u32 = WM_APP + 6;
-/// Asks the app to quit, as Quit does: from a newer copy installing itself over this one.
+/// Asks the app to quit, as Quit does.
 const WM_QUIT_APP: u32 = WM_APP + 7;
 /// Shows the Open dialog for choosing Deceive, outside any use of the app state.
 const WM_PICK_DECEIVE: u32 = WM_APP + 9;
@@ -85,10 +81,11 @@ struct Switched {
 /// What a worker thread finished.
 enum Done {
     Switched(Switched),
-    Update(Result<updating::Found, String>),
     /// A chosen Deceive was checked and copied, or why not.
     Deceive(Result<deceive::Chosen, String>),
     Ranks(Ranked),
+    /// The shop, or why it couldn't be read; first the number of the look for it (`App::shop_look`).
+    Shop(u64, Result<shop::Shop, String>),
 }
 
 /// What a look at the Riot Client for ranks found.
@@ -228,14 +225,6 @@ pub struct App {
     field_colours: theme::FieldColours,
     /// A failed switch, shown when the panel next opens.
     pending_error: Option<String>,
-    /// An update check or install is running on its worker thread.
-    updating: bool,
-    /// The user asked for the running check (Settings shows how it went).
-    update_asked: bool,
-    /// The version swapped in on disk, waiting to restart into.
-    updated_to: Option<update::Version>,
-    /// The user asked for that update: restart as soon as no work is running, back into the panel.
-    restart_asked: bool,
     /// The running switch: its number in `SWITCHES` and the flag that stops it. A stopped switch's
     /// worker may still be finishing a step; its result is then ignored.
     switch: Option<(u64, Arc<AtomicBool>)>,
@@ -243,6 +232,8 @@ pub struct App {
     reading_ranks: u32,
     /// When the last look for ranks began.
     ranks_read_at: Option<Instant>,
+    /// Counts looks at the shop: only the latest one's answer is shown.
+    shop_look: u64,
     /// The Open dialog for choosing Deceive is up.
     picking: bool,
     /// The app itself asked for that dialog and it hasn't opened yet.
@@ -541,6 +532,31 @@ fn on_ranks(app: &mut App, done: Ranked) {
     }
 }
 
+/// Opens the Shop page and reads the signed-in player's shop on a worker thread.
+fn open_shop(app: &mut App) {
+    flyout::go(app, View::Shop, app.ui.keyboard.then_some(Act::Back));
+    flyout::refresh(app);
+    app.shop_look += 1;
+    let (main, look) = (app.main.0 as usize, app.shop_look);
+    std::thread::spawn(move || deliver(main, Done::Shop(look, shop::read())));
+}
+
+/// The shop was read: shown if its page is still open and wasn't opened again since.
+fn on_shop(app: &mut App, look: u64, result: Result<shop::Shop, String>) {
+    if look != app.shop_look || app.ui.view != View::Shop {
+        return;
+    }
+    app.ui.shop = match result {
+        Ok(shop) => {
+            let (saved, _) = accounts::list(&app.store);
+            let owner = saved.into_iter().find(|a| a.record.as_ref().is_some_and(|r| r.puuid == shop.puuid));
+            ShopPage::Ready(shop, owner.map(|a| a.nickname))
+        }
+        Err(why) => ShopPage::Failed(why),
+    };
+    flyout::refresh(app);
+}
+
 /// Shows the closed hand of a dragged account, drawn for `hwnd`'s DPI the first time it's needed
 /// there (the resize pointer if it can't be drawn).
 fn show_grab_cursor(a: &mut App, hwnd: HWND) {
@@ -558,9 +574,10 @@ fn show_grab_cursor(a: &mut App, hwnd: HWND) {
     unsafe { SetCursor(cursor) };
 }
 
-/// Goes back to the account list from Settings or the confirm view.
+/// Goes back to the account list from the shop, Settings or the confirm view.
 fn back_to_main(app: &mut App) {
-    flyout::go(app, View::Main, app.ui.keyboard.then_some(Act::Settings));
+    let opener = if app.ui.view == View::Shop { Act::Shop } else { Act::Settings };
+    flyout::go(app, View::Main, app.ui.keyboard.then_some(opener));
     flyout::refresh(app);
 }
 
@@ -651,6 +668,7 @@ fn act(app: &mut App, a: Act) {
             flyout::go(app, View::Settings, app.ui.keyboard.then_some(Act::Back));
             flyout::refresh(app);
         }
+        Act::Shop => open_shop(app),
         Act::Appearance(i) if i < APPEARANCES.len() => {
             app.ui.appearance = i;
             theme::save_choices(&app.ui);
@@ -718,7 +736,6 @@ fn act(app: &mut App, a: Act) {
             app.ui.focus = Some(a);
             form::sync_focus(app);
         }
-        Act::CheckUpdates => updating::start(app, true),
     }
 }
 
@@ -760,9 +777,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     let next = DONE.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
                     match next {
                         Some(Done::Switched(done)) => with(|a| on_switched(a, done)),
-                        Some(Done::Update(done)) => with(|a| updating::on_done(a, done)),
                         Some(Done::Deceive(done)) => with(|a| on_deceive_checked(a, done)),
                         Some(Done::Ranks(done)) => with(|a| on_ranks(a, done)),
+                        Some(Done::Shop(look, result)) => with(|a| on_shop(a, look, result)),
                         None => break,
                     };
                 }
@@ -793,7 +810,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 if wparam.0 == tray::T_PROMOTE && with(tray::try_promote).unwrap_or(true) {
                     let _ = KillTimer(Some(hwnd), tray::T_PROMOTE);
                 }
-                updating::on_timer(hwnd, wparam.0);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
@@ -1197,46 +1213,9 @@ fn pre_translate(msg: &MSG) -> bool {
 
 // ---- Starting -------------------------------------------------------------------------------
 
-fn message_box(text: &str) {
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("AccountSwitcher"), MB_OK | MB_ICONWARNING);
-    }
-}
-
 /// The running copy's main window, found by class and this profile's title.
 fn running_copy() -> Option<HWND> {
     unsafe { FindWindowW(MAIN_CLASS, &HSTRING::from(profile::instance_name())) }.ok()
-}
-
-/// Asks the running copy at `exe` (if that is what runs) to quit, and waits for it to go.
-fn stop_running_copy(exe: &Path) {
-    let Some(h) = running_copy() else { return };
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    let Some(copy) = procs::by_pid(pid) else { return };
-    if copy.image.as_ref().is_some_and(|i| i.as_os_str().eq_ignore_ascii_case(exe.as_os_str())) {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_QUIT_APP, WPARAM(0), LPARAM(0));
-        }
-        copy.wait(Duration::from_secs(10));
-    }
-}
-
-/// A copy started from anywhere but the install folder installs itself there and starts that
-/// copy instead. True when this process should now exit.
-fn install_self() -> bool {
-    let Some(target) = install::exe() else { return false };
-    // Never replace a newer installed copy with this one.
-    let newer = target.exists() && update::file_version(&target).is_some_and(|v| v > update::Version::current());
-    if !newer {
-        stop_running_copy(&target);
-        if let Err(e) = install::place_self() {
-            message_box(&format!("{e} It will run from where it is for now."));
-            return false;
-        }
-    }
-    let me = unsafe { GetCurrentProcessId() }.to_string();
-    std::process::Command::new(&target).args(["--updated", &me, "--open"]).spawn().is_ok()
 }
 
 fn main() {
@@ -1251,21 +1230,6 @@ fn main() {
     {
         if let Some(i) = args.iter().position(|a| a == "--shots") {
             shots::run(args.get(i + 1).map(String::as_str).unwrap_or("shots"));
-            return;
-        }
-        if let Some(i) = args.iter().position(|a| a == "--film") {
-            film::run(args.get(i + 1).map(String::as_str).unwrap_or("film"));
-            return;
-        }
-    }
-    // After an update or an install, the copy that started this one is still on its way out.
-    if let Some(pid) = args.iter().position(|a| a == "--updated").and_then(|i| args.get(i + 1)?.parse().ok()) {
-        install::wait_for_exit(pid, Duration::from_secs(10));
-    }
-    if install::enabled() {
-        if install::is_installed() {
-            install::clean_up();
-        } else if !flag("--portable") && install_self() {
             return;
         }
     }
@@ -1352,9 +1316,6 @@ fn main() {
         theme::load_choices(&mut ui);
         let (light, accent) = theme::read_system();
         ui.system_accent = accent;
-        if updating::offered() {
-            ui.updates = Updates::Idle;
-        }
         let theme = theme::theme_for(&ui, light);
         theme::apply_dwm(panel, &theme);
         let mut freq = 0i64;
@@ -1381,13 +1342,10 @@ fn main() {
             fields,
             field_font: None,
             pending_error: None,
-            updating: false,
-            update_asked: false,
-            updated_to: None,
-            restart_asked: false,
             switch: None,
             reading_ranks: 0,
             ranks_read_at: None,
+            shop_look: 0,
             picking: false,
             pick_asked: false,
             pick_from_settings: false,
@@ -1404,12 +1362,6 @@ fn main() {
         APP.with(|c| *c.borrow_mut() = Some(app));
         with(tray::add);
         tray::first_run_setup(main);
-        if install::is_installed() {
-            install::add_to_start_menu();
-        }
-        if updating::offered() {
-            updating::schedule(main);
-        }
         if flag("--open") {
             with(flyout::show);
         }

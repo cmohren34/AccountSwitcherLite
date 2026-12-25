@@ -1,10 +1,11 @@
-//! The flyout's content: layout, drawing and hit areas for the account list, settings, the
+//! The flyout's content: layout, drawing and hit areas for the account list, the shop, settings, the
 //! "close the game?" question and the add/edit form.
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
-use accountswitcher::rank::{Badge, Ladder, Rank};
+use accountswitcher::rank::{self, Badge, Ladder, Rank};
 use accountswitcher::riot::LAUNCH_TARGETS;
+use accountswitcher::shop::{self, Item, Shop};
 
 use crate::gfx::{rect, Align, Font, Gfx, Paint, Rgb, Theme};
 
@@ -88,14 +89,14 @@ pub enum Act {
     Field(usize),
     /// The form's tag for the game at this index of `riot::LAUNCH_TARGETS`: on or off.
     Tag(usize),
-    /// The version in Settings' footer: checks for an update now (and installs it).
-    CheckUpdates,
     /// Opens or closes the menu of what to open after sign-in.
     LaunchMenu,
     /// Opens or closes the theme menu (Settings).
     ThemeMenu,
     /// Stops the switch that is running (on the row signing in).
     Stop,
+    /// Opens the signed-in player's VALORANT shop.
+    Shop,
 }
 
 impl Act {
@@ -121,12 +122,12 @@ impl Act {
             Act::Save => 8,
             Act::Remove => 9,
             Act::Settings => 10,
-            Act::CheckUpdates => 12,
             Act::Deceive => 13,
             Act::ChooseDeceive => 14,
             Act::LaunchMenu => 15,
             Act::ThemeMenu => 16,
             Act::Stop => 17,
+            Act::Shop => 18,
         }
     }
 }
@@ -135,6 +136,8 @@ impl Act {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
     Main,
+    /// What it holds is `Ui::shop`.
+    Shop,
     Settings,
     /// Asking before closing running games: the account to switch to, the games' names and how
     /// many there are.
@@ -173,6 +176,7 @@ impl Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Main,
+    Shop,
     Settings,
     Confirm,
     Form,
@@ -182,6 +186,7 @@ impl View {
     pub fn page(&self) -> Page {
         match self {
             View::Main => Page::Main,
+            View::Shop => Page::Shop,
             View::Settings => Page::Settings,
             View::Confirm { .. } => Page::Confirm,
             View::Form(_) => Page::Form,
@@ -217,6 +222,15 @@ pub fn field_name(i: usize, editing: bool) -> &'static str {
     }
 }
 
+/// The Shop page's content.
+pub enum ShopPage {
+    Loading,
+    /// The shop, and the nickname of the saved account it belongs to, when known.
+    Ready(Shop, Option<String>),
+    /// Why it couldn't be read.
+    Failed(String),
+}
+
 /// One saved account as the list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -226,26 +240,14 @@ pub struct Account {
     pub known: bool,
     /// Its VALORANT rank when last read.
     pub rank: Option<Rank>,
+    /// The highest VALORANT tier it ever held, when last read.
+    pub peak: Option<u32>,
     /// Its League of Legends (Solo/Duo) rank when last read.
     pub solo: Option<Ladder>,
     /// Its TFT rank when last read.
     pub tft: Option<Ladder>,
     /// The games it is tagged for; none shows it whatever game is chosen.
     pub tags: Vec<String>,
-}
-
-/// The updater as Settings shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Updates {
-    /// Not offered (a development build, or a copy not installed).
-    #[default]
-    Off,
-    Idle,
-    Checking,
-    UpToDate,
-    /// An update is in place; the app restarts into it once no switch, rank read or Deceive
-    /// choice is running.
-    Ready,
 }
 
 /// The panel's colour scheme: follow Windows, or always light or dark.
@@ -417,6 +419,7 @@ pub struct Control {
 
 pub struct Ui {
     pub view: View,
+    pub shop: ShopPage,
     /// Saved accounts, in the order the player arranged them (new ones last).
     pub accounts: Vec<Account>,
     /// The account last switched to.
@@ -450,7 +453,6 @@ pub struct Ui {
     pub accent: usize,
     /// Windows' accent colour, shown on the "System" swatch.
     pub system_accent: Rgb,
-    pub updates: Updates,
     /// What went wrong, shown in red at the end of the main view or Settings until the view
     /// changes or the flyout closes.
     pub error: Option<String>,
@@ -509,7 +511,7 @@ impl Ui {
         match game {
             "LOL" => a.solo.map(|r| r.badge()),
             "TFT" => a.tft.map(|r| r.badge()),
-            _ => a.rank.map(|r| r.badge()),
+            _ => rank::valorant_badge(a.rank, a.peak),
         }
     }
 
@@ -539,6 +541,7 @@ impl Ui {
     pub fn new() -> Ui {
         Ui {
             view: View::Main,
+            shop: ShopPage::Loading,
             accounts: Vec::new(),
             last: None,
             busy: None,
@@ -557,7 +560,6 @@ impl Ui {
             appearance: 0,
             accent: 0,
             system_accent: Rgb(0x0078D4),
-            updates: Updates::Off,
             error: None,
             hover: None,
             menu: None,
@@ -700,6 +702,7 @@ impl Ui {
         match &self.view {
             View::Form(f) => f.error.clone(),
             View::Confirm { games, .. } => Some(confirm_text(games)),
+            View::Shop => Some(shop_text(&self.shop)),
             View::Main | View::Settings if self.deceive_checking => Some(DECEIVE_CHECKING.into()),
             View::Main | View::Settings if self.deceive_choosing => Some(DECEIVE_CHOOSING.into()),
             View::Main | View::Settings => self.busy.as_ref().map(|n| format!("Signing in to {n}")),
@@ -709,6 +712,7 @@ impl Ui {
     pub fn accessible_name(&self) -> &'static str {
         match &self.view {
             View::Main => "AccountSwitcher",
+            View::Shop => "Shop",
             View::Settings => "Settings",
             View::Confirm { .. } => "Close the game and switch",
             View::Form(f) if f.editing.is_some() => "Edit account",
@@ -763,6 +767,7 @@ impl Ui {
         };
         let h = match &self.view {
             View::Main => main_view(&mut c, self),
+            View::Shop => shop_view(&mut c, &self.shop),
             View::Settings => settings_view(&mut c, self),
             View::Confirm { games, .. } => confirm_view(&mut c, games),
             View::Form(f) => form_view(&mut c, self, f),
@@ -1088,26 +1093,31 @@ impl Cv<'_, '_> {
         let edit = rect(LIST_X + LIST_W - 6.0 - 44.0, mid - 14.0, 24.0, 28.0);
         let grip = rect(edit.right, mid - 14.0, 20.0, 28.0);
         let room = edit.left - 6.0 - EDGE;
-        let line2 = if signing_in {
-            "Signing in\u{2026}".to_string()
+        // The username gives way to what follows it: a long one is cut short, not the rank.
+        let (user, rr) = if signing_in {
+            ("Signing in\u{2026}", String::new())
         } else {
             let user = if ui.show_usernames { a.username.as_str() } else { "" };
             let rr = ui.badge(a).and_then(|b| b.label).unwrap_or_default();
-            [user, rr.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" \u{00B7} ")
+            (user, if user.is_empty() || rr.is_empty() { rr } else { format!(" \u{00B7} {rr}") })
         };
+        let one_line = user.is_empty() && rr.is_empty();
         let ink = if busy && !signing_in { t.faint } else { t.text };
         let dotted = signing_in || last;
         let name_room = if dotted { room - 14.0 } else { room };
         let top = mid - 17.5;
-        let name_at = if line2.is_empty() { rect(EDGE, y, name_room, h) } else { rect(EDGE, top, name_room, 18.0) };
+        let name_at = if one_line { rect(EDGE, y, name_room, h) } else { rect(EDGE, top, name_room, 18.0) };
         self.line(name, Font::BodyMedium, name_at, ink, Align::Left);
         if dotted {
             let x = EDGE + self.measure(name, Font::BodyMedium, 1000.0).0.min(name_room) + 9.0;
             self.dot(x, center(name_at).1 + 0.5, 3.0, if signing_in { t.accent } else { t.live }, 1.0);
         }
-        if !line2.is_empty() {
+        if !one_line {
             let c2 = if signing_in { t.accent_text } else { t.faint };
-            self.line(&line2, Font::Small, rect(EDGE, top + 19.0, room, 16.0), c2, Align::Left);
+            let width = |s: &str| if s.is_empty() { 0.0 } else { self.measure(s, Font::Small, 1000.0).0.ceil() };
+            let uw = width(user).min((room - width(&rr)).max(0.0));
+            self.line(user, Font::Small, rect(EDGE, top + 19.0, uw, 16.0), c2, Align::Left);
+            self.line(&rr, Font::Small, rect(EDGE + uw, top + 19.0, room - uw, 16.0), c2, Align::Left);
         }
         // The rank's icon, alone at the row's end, on the column of the drag handle that replaces it
         // (and of the footer's Settings button). Unranked shows nothing, like a rank not read yet;
@@ -1215,6 +1225,56 @@ impl Cv<'_, '_> {
         self.line("Add account", Font::Body, rect(TEXT_X, y, LIST_W - TEXT_X, h), ink, Align::Left);
         self.control(row, 8.0, Act::Add, || "Add account".into(), ControlKind::Button, true, None);
         h
+    }
+
+    /// The way to the Shop page: a bag, "Daily shop" and a chevron. Returns its height.
+    fn shop_row(&mut self, y: f32) -> f32 {
+        let t = *self.t;
+        let h = 36.0;
+        let row = rect(LIST_X, y, LIST_W, h);
+        let k = self.hover_t(Act::Shop);
+        self.fill(row, 8.0, t.hover, k);
+        let ink = t.muted.mix(t.text, k);
+        let cy = y + h / 2.0;
+        self.icon(LEAD_X, cy, 14.0, &[(2.75, 5.25), (13.25, 5.25), (12.5, 13.75), (3.5, 13.75), (2.75, 5.25)], ink);
+        self.icon(
+            LEAD_X,
+            cy,
+            14.0,
+            &[(5.5, 7.5), (5.5, 4.0), (6.75, 2.25), (9.25, 2.25), (10.5, 4.0), (10.5, 7.5)],
+            ink,
+        );
+        self.line("Daily shop", Font::Body, rect(TEXT_X, y, LIST_W - TEXT_X, h), ink, Align::Left);
+        self.icon(CHEVRON_X, cy, 14.0, &[(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)], ink);
+        self.control(row, 8.0, Act::Shop, || "Daily shop".into(), ControlKind::Button, true, None);
+        h
+    }
+
+    /// A group of the shop: its name and when it ends over a card per skin. Returns its height.
+    fn offers(&mut self, y: f32, name: &str, ends: &str, items: &[Item]) -> f32 {
+        const CARD_H: f32 = 60.0;
+        let t = *self.t;
+        let w = WIDTH - 2.0 * EDGE;
+        let ew = self.measure(ends, Font::Small, 200.0).0.ceil();
+        self.line(name, Font::Label, rect(EDGE, y, w - ew - 8.0, 18.0), t.muted, Align::Left);
+        self.line(ends, Font::Small, rect(EDGE + w - ew - 2.0, y, ew + 2.0, 18.0), t.faint, Align::Right);
+        let mut at = y + 24.0;
+        for item in items {
+            let card = rect(EDGE, at, w, CARD_H);
+            self.fill(card, 8.0, t.field, 1.0);
+            self.outline(card, 8.0, t.field_line, 1.0);
+            if let (Some(p), Some(png)) = (self.p, &item.picture) {
+                p.picture(&item.id, png, rect(card.left + 10.0, at + 8.0, 96.0, CARD_H - 16.0));
+            }
+            let x = card.left + 118.0;
+            let room = card.right - 10.0 - x;
+            let top = at + CARD_H / 2.0 - 17.5;
+            self.line(item.shown_name(), Font::BodyMedium, rect(x, top, room, 18.0), t.text, Align::Left);
+            let ink = if item.was.is_some() { t.accent_text } else { t.muted };
+            self.line(&item.price_label(), Font::Small, rect(x, top + 19.0, room, 16.0), ink, Align::Left);
+            at += CARD_H + 6.0;
+        }
+        at - y
     }
 
     /// A drop-down button whose content ends at `right`: its value and a chevron (pointing up when
@@ -1431,40 +1491,13 @@ impl Cv<'_, '_> {
         SET_ROW_H
     }
 
-    /// The Settings foot: the version (which checks for an update when clicked, in the installed
-    /// copy) and Quit, which also stops a running switch. Returns its height.
-    fn settings_footer(&mut self, y: f32, updates: &Updates) -> f32 {
+    /// The Settings foot: the version and Quit, which also stops a running switch. Returns its height.
+    fn settings_footer(&mut self, y: f32) -> f32 {
         let t = *self.t;
         let h = self.footer_band(y);
-        let version = env!("CARGO_PKG_VERSION");
-        let label = match updates {
-            Updates::Checking => "Checking\u{2026}".to_string(),
-            Updates::UpToDate => "Up to date".to_string(),
-            Updates::Ready => "Update ready".to_string(),
-            _ => format!("Version {version}"),
-        };
+        let label = concat!("Lite ", env!("CARGO_PKG_VERSION"));
         let top = y + FOOT_BTN_Y;
-        let tw = self.measure(&label, Font::Small, 200.0).0.ceil();
-        let area = rect(EDGE - 6.0, top, tw + 12.0, FOOT_BTN_H);
-        let clickable = matches!(updates, Updates::Idle | Updates::UpToDate);
-        let k = if clickable { self.hover_t(Act::CheckUpdates) } else { 0.0 };
-        self.line(&label, Font::Small, rect(EDGE, top, tw + 4.0, FOOT_BTN_H), t.faint.mix(t.muted, k), Align::Left);
-        if clickable {
-            let spoken = if matches!(updates, Updates::UpToDate) {
-                format!("Version {version}, up to date. Check for updates")
-            } else {
-                format!("Version {version}. Check for updates")
-            };
-            self.control(area, 8.0, Act::CheckUpdates, || spoken, ControlKind::Button, true, None);
-        } else if matches!(updates, Updates::Checking | Updates::Ready) {
-            // Not clickable, but a screen reader still hears where the update is.
-            let spoken = if matches!(updates, Updates::Ready) {
-                "Update ready. AccountSwitcher restarts soon"
-            } else {
-                "Checking for updates"
-            };
-            self.control(area, 8.0, Act::CheckUpdates, || spoken.into(), ControlKind::Button, false, None);
-        }
+        self.line(label, Font::Small, rect(EDGE, top, 120.0, FOOT_BTN_H), t.faint, Align::Left);
         let w = self.button_width("Quit", true);
         self.button(
             WIDTH - LIST_X - w,
@@ -1658,7 +1691,12 @@ fn main_view(c: &mut Cv, ui: &Ui) -> f32 {
     } else {
         c.fade(K_EMPTY, false, HOVER_S);
     }
-    y += c.add_row(y) + 6.0;
+    y += c.add_row(y);
+    // VALORANT's shop, unless another game is chosen.
+    if matches!(ui.filter_tag(), None | Some("VAL")) {
+        y += c.shop_row(y);
+    }
+    y += 6.0;
     // The dragged row rides above the others, under the pointer, on a menu's surface.
     if let (Some(f), Some(top)) = (from, ui.drag_top()) {
         let t = *c.t;
@@ -1688,6 +1726,58 @@ fn main_view(c: &mut Cv, ui: &Ui) -> f32 {
         c.menu(picker.right - LAUNCH_MENU_W, y - 2.0 - mh, LAUNCH_MENU_W, MENU_RISE, &items);
     }
     y + h
+}
+
+/// Shown while the shop is read.
+const SHOP_LOADING: &str = "Loading your shop\u{2026}";
+
+/// "Resets in 5h 12m", `left` seconds counted from when the shop was read.
+fn ends(verb: &str, left: u64, shop: &Shop) -> String {
+    format!("{verb} in {}", shop::time_left(left.saturating_sub(shop.read_at.elapsed().as_secs())))
+}
+
+fn shop_view(c: &mut Cv, page: &ShopPage) -> f32 {
+    let t = *c.t;
+    let mut y = c.back_row("Shop");
+    match page {
+        ShopPage::Loading => y += c.card(LIST_X, y, SHOP_LOADING, false),
+        ShopPage::Failed(why) => y += c.card(LIST_X, y, why, false),
+        ShopPage::Ready(shop, owner) => {
+            if let Some(vp) = shop.vp {
+                c.line(&shop::vp(vp), Font::Label, rect(WIDTH - EDGE - 120.0, 6.0, 120.0, 36.0), t.text, Align::Right);
+            }
+            y += 2.0;
+            let daily = owner.as_ref().map_or("Daily offers".to_string(), |o| format!("{o}\u{2019}s daily offers"));
+            y += c.offers(y, &daily, &ends("Resets", shop.daily_left, shop), &shop.daily);
+            if !shop.night.is_empty() {
+                y += 10.0;
+                y += c.offers(y, "Night Market", &ends("Ends", shop.night_left, shop), &shop.night);
+            }
+            y += 2.0;
+        }
+    }
+    y + 6.0
+}
+
+/// The Shop page as a screen reader hears it.
+fn shop_text(page: &ShopPage) -> String {
+    let list = |items: &[Item]| {
+        items.iter().map(|i| format!("{}, {}", i.shown_name(), i.price_label())).collect::<Vec<_>>().join("; ")
+    };
+    match page {
+        ShopPage::Loading => SHOP_LOADING.into(),
+        ShopPage::Failed(why) => why.clone(),
+        ShopPage::Ready(shop, owner) => {
+            let mut parts = Vec::new();
+            parts.extend(owner.as_ref().map(|o| format!("Shop of {o}")));
+            parts.extend(shop.vp.map(|n| format!("Balance {}", shop::vp(n))));
+            parts.push(format!("{}: {}", ends("Resets", shop.daily_left, shop), list(&shop.daily)));
+            if !shop.night.is_empty() {
+                parts.push(format!("Night Market, {}: {}", ends("ends", shop.night_left, shop), list(&shop.night)));
+            }
+            parts.join(". ")
+        }
+    }
 }
 
 fn settings_view(c: &mut Cv, ui: &Ui) -> f32 {
@@ -1730,7 +1820,7 @@ fn settings_view(c: &mut Cv, ui: &Ui) -> f32 {
     if let Some(e) = &ui.error {
         y += c.card(LIST_X, y, e, true);
     }
-    let h = c.settings_footer(y, &ui.updates);
+    let h = c.settings_footer(y);
     if open {
         let items: Vec<(&str, String, Act, bool)> = APPEARANCES
             .iter()

@@ -1,112 +1,99 @@
-# AccountSwitcher
+# AccountSwitcher Lite
 
-**Switch between your Riot accounts in one click.**
+**Switch between your Riot accounts in one click, and see each account's peak VALORANT rank and your daily shop.**
 
-[![Downloads](https://raw.githubusercontent.com/ahizechi/AccountSwitcher/badges/downloads.svg)](https://github.com/ahizechi/AccountSwitcher/releases)
-
-Save your Riot accounts once, then pick one from the taskbar. AccountSwitcher closes the game, reopens the Riot
-Client and signs you in, so you don't have to type a username and password again. It can also start VALORANT,
-League of Legends or Teamfight Tactics for you once you're in.
-
-https://github.com/user-attachments/assets/82af39c6-5057-4a42-ba62-c2f7ce56bca6
+A fork of [ahizechi/AccountSwitcher](https://github.com/ahizechi/AccountSwitcher) v0.3.0, a Windows tray app that signs the
+Riot Client in to the saved account you pick. The switching, ranks, Deceive support and design are the original author's
+work. This fork adds two features and takes out the updater and installer.
 
 <p>
-  <img src="docs/flyout.png" height="300" alt="The AccountSwitcher panel: five saved accounts with the last used one marked by a green dot, each with its username, RR and VALORANT rank icon; Add account; and along the foot Deceive (a tick box), what opens after sign-in (Valorant) and Settings">
-  <img src="docs/settings.png" height="300" alt="AccountSwitcher settings: theme, accent colour, check boxes for Usernames, Ask to close games and Startup, Deceive, the version number and Quit">
-  <img src="docs/add.png" height="300" alt="Adding an account: boxes for a nickname, the Riot username and the password, the game tags #VAL, #LOL and #TFT, with Cancel and Save">
+  <img src="docs/lite-accounts.png" height="390" alt="The panel: five saved accounts with their RR, peak rank and rank icon, then Add account and Daily shop">
+  <img src="docs/lite-shop.png" height="390" alt="The Shop page: four daily skins with pictures and prices, the reset timer and the VP balance">
 </p>
 
-## Download
+*Sample accounts and offers.*
 
-You need Windows 10 or 11 and the Riot Client.
+## What's different
 
-1. Download the `.exe` from the [latest release](https://github.com/ahizechi/AccountSwitcher/releases/latest).
-2. Open it. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway**. Windows shows
-   this for apps from small developers that haven't paid for a code-signing certificate.
-3. That's it. AccountSwitcher installs itself, starts, and adds its icon to the taskbar, next to the clock. You can
-   delete the file you downloaded.
+### Added
 
-## How to use it
+- **Peak rank:** each account shows its highest VALORANT rank beside its RR, like `45 RR · Peak Dia 3`. It's the highest
+  rank the account won a ranked game at or finished an act on. Ranks from before Ascendant existed are converted to
+  today's, so an old Immortal still counts as Immortal.
+- **Daily shop:** the signed-in account's four daily skins with pictures and prices, the reset timer, the VP balance, and
+  the Night Market while it's on. It can only be viewed; the app can't buy anything.
+- **API notes:** [docs/riot-client-api.md](docs/riot-client-api.md) summarises the unofficial Riot API the app reads from.
 
-Click the AccountSwitcher icon on the taskbar to open it. If you can't see the icon, click the small arrow next to
-the clock.
+### Removed
 
-- **Add an account:** click **Add account**, give it a nickname you'll recognise (like "Main" or "Smurf"), then
-  enter its Riot username and password.
-- **Switch:** click an account. AccountSwitcher signs you in to it, first signing the Riot Client out of any account
-  it kept signed in ("Stay signed in"). The green dot shows the account you used last.
-- **Ranks:** each account shows its rank for the game picked at the bottom: VALORANT's icon and RR, or League of
-  Legends' (Solo/Duo) or Teamfight Tactics' emblem, division and LP. With **Riot Client** picked, it shows the rank
-  of the game the account is tagged for. A rank shows once you've signed in to the account through AccountSwitcher.
-  VALORANT ranks are read while you're signed in to the Riot Client; League and TFT ranks while League or TFT is
-  open (the League client reads only accounts on its own region). Ranks refresh when you open AccountSwitcher.
-  If you sign in to a different account by hand while AccountSwitcher is signing you in, a rank can land on the wrong
-  row; switching to either account again puts it right.
-- **Open a game straight away:** at the bottom, click the game button (it shows **Riot Client** at first) and pick
-  **Valorant**, **League of Legends** or **Teamfight Tactics** before you click an account. Pick **Riot Client** to
-  stop at the Riot Client.
-- **Tags:** tick **#VAL**, **#LOL** or **#TFT** when you add or edit an account. Picking a game at the bottom then
-  lists only the accounts tagged for it, plus any account with no tags. **Riot Client** lists them all.
-- **Change or remove an account:** point at it and click the pencil that takes the rank's place.
-- **Reorder accounts:** point at an account and drag it by the dotted handle at the end of its row. With the keyboard, move to an
-  account and press **Alt+Up** or **Alt+Down**. The order is kept.
-- **Settings** (the sliders button at the bottom): choose a light or dark look and a colour, then tick or untick:
-  - **Usernames:** show each account's Riot username. Untick it to hide them, which is handy when streaming.
-  - **Ask to close games:** ask before closing a running game. Unticked, switching closes it straight away.
-  - **Startup:** start AccountSwitcher with Windows.
-- **Appear offline:** if you use [Deceive](https://github.com/molenzwiebel/Deceive), tick **Deceive** and choose
-  `Deceive.exe` the first time. Each switch then starts the Riot Client through Deceive, so you
-  stay offline. Untick it to switch online.
-  - You only choose Deceive once; AccountSwitcher remembers it. After you update Deceive, choose the new one under
-    **Deceive** in Settings.
-  - Only an official Deceive is accepted. When you choose it, it's checked against Deceive's releases on GitHub
-    (this needs an internet connection), and AccountSwitcher keeps its own copy, checked again before every switch.
-  - If Deceive is running but the box is unticked, switching stops and tells you, so you aren't signed in online.
-  - Deceive is a separate program that you download yourself, and it shows its own messages.
+- **Updater:** it never checks for, downloads or installs updates.
+- **Self-install:** it runs from wherever you put the exe, and adds no Start menu shortcut.
+- The original's release scripts, download badge and its documentation for them.
+
+### Changed
+
+- It keeps accounts and settings under its own names, so it can sit beside the original without sharing anything.
+- A long username is shortened to make room for the rank, instead of the rank being cut off.
+
+## Status
+
+The automated tests run against a stand-in Riot Client and servers. Riot doesn't document the shop and rank requests, so
+they can stop working whenever Riot changes them.
+
+## Build it
+
+There's no download yet. You need Windows 10 or 11, [Rust](https://rustup.rs) (stable, MSVC) and Visual Studio's C++
+build tools.
+
+```powershell
+. .\scripts\env.ps1
+Invoke-ReleaseBuild    # target\release\accountswitcher.exe
+cargo test             # runs on hidden desktops against a stand-in Riot Client
+```
+
+## Use it
+
+1. Open the exe, then click its icon by the clock.
+2. Click **Add account** and enter a nickname, the Riot username and the password.
+3. Click an account to sign in to it. If Riot asks for a captcha or a code, you complete it yourself.
 
 Good to know:
 
-- Switching closes any Riot game that's running, without asking, unless **Ask to close games** is ticked.
-- If Riot asks for anything after your password, such as a captcha or a verification code, you complete it yourself.
-- **Stay signed in** is always left unticked, so the next person to open the Riot Client isn't signed in as you.
-
-## Updates
-
-AccountSwitcher never moves you to a new version on its own, except for an important update, which installs in the
-background. To get the newest version any time, open **Settings** and click the version number.
+- Switching closes a running Riot game without asking, unless **Ask to close games** is ticked in Settings.
+- Ranks appear once you've signed in to an account through the app.
+- The shop is only for the account signed in to the Riot Client, because Riot doesn't share anyone else's.
+- **Deceive** (appear offline) is optional, and you download it yourself.
 
 ## Privacy
 
-Your passwords are kept by Windows on your PC, and AccountSwitcher only ever enters them into the Riot Client. It
-doesn't collect anything about you.
+- **Passwords** are kept in Windows Credential Manager, in entries starting with `AccountSwitcherLite:`. They're only
+  entered into the Riot Client.
+- **Login tokens** are read from the Riot Client on your PC to ask Riot's own servers (`*.a.pvp.net`) for ranks and the
+  shop. They stay in memory and go only to Riot.
+- **Skin names and pictures** come from [valorant-api.com](https://valorant-api.com), a community site. It sees your IP
+  address and the skin's id, never your account. Each skin is downloaded once and kept in
+  `%LOCALAPPDATA%\AccountSwitcherLite\Skins`.
+- **Deceive:** choosing a Deceive program makes one request to `api.github.com`, to check it against the official releases.
 
-To show ranks, AccountSwitcher asks the Riot Client on your PC who is signed in, then asks Riot's VALORANT servers
-for your saved accounts' ranks, the same way the game does. League and TFT ranks come from the League client on
-your PC while it's open. Riot doesn't document either for other apps. The ranks stay on your PC.
+## Risk
 
-## Uninstall
+Riot doesn't endorse this app. Automating the sign-in and reading ranks and the shop this way could be against its rules,
+so use it at your own risk.
 
-1. Open AccountSwitcher, go to **Settings**, untick **Startup**, then click **Quit**.
-2. Press **Win + R**, paste `%LOCALAPPDATA%\Programs\AccountSwitcher`, press Enter, and delete the folder that opens.
-   If you used Deceive with it, do the same for `%LOCALAPPDATA%\AccountSwitcher`, which holds its copy of Deceive.
-3. To remove your saved accounts too: open **Credential Manager** from the Start menu, choose **Windows
-   Credentials**, and remove the entries starting with `AccountSwitcher:`.
-4. To remove its settings: press **Win + R**, type `regedit`, press Enter, go to
-   `HKEY_CURRENT_USER\Software\AccountSwitcher` and delete that key.
+## Remove it
 
-## Questions and problems
+Untick **Startup** in Settings and click **Quit**, then delete the exe, the `AccountSwitcherLite:` entries in Credential
+Manager, the registry key `HKEY_CURRENT_USER\Software\AccountSwitcherLite` and the folder
+`%LOCALAPPDATA%\AccountSwitcherLite`.
 
-Something not working? [Report it here](https://github.com/ahizechi/AccountSwitcher/issues). If you've found a
-security problem, please follow [SECURITY.md](SECURITY.md) instead of posting it publicly.
+## Credits and licence
 
-Developers: see [building from source](docs/building.md).
+[MIT](LICENSE), like the original, which is copyright ahizechi. The API notes are based on
+[techchrism/valorant-api-docs](https://github.com/techchrism/valorant-api-docs) (MIT). The
+[Geist](https://vercel.com/font) font is under the [SIL Open Font License](assets/Geist-OFL.txt).
 
-## Licence
+The rank icons and the skin pictures in the screenshot belong to Riot Games and aren't covered by the MIT licence.
 
-AccountSwitcher is free and open source under the [MIT licence](LICENSE). It uses the [Geist](https://vercel.com/font)
-font under the [SIL Open Font License](assets/Geist-OFL.txt). The VALORANT rank icons and League of Legends ranked
-emblems in [assets/ranks](assets/ranks) belong to Riot Games and aren't covered by the MIT licence.
-
-AccountSwitcher isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone
+AccountSwitcher Lite isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone
 officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are
 trademarks or registered trademarks of Riot Games, Inc.

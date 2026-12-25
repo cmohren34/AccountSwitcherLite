@@ -1,7 +1,7 @@
 //! Where this copy of the app keeps its data. Release builds always use the real places. Debug
 //! builds started with `ACCOUNTSWITCHER_PROFILE=<name>` (letters, digits and `-`) use their own
 //! credential prefix, registry key, startup entry and single-instance name, and may read Riot's
-//! records, the update feed and the install folder from test folders. The end-to-end tests run
+//! records from test folders. The end-to-end tests run
 //! that way, so they never see or change the user's accounts and settings.
 
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ fn test_dir(var: &str) -> Option<PathBuf> {
 pub fn credential_prefix() -> String {
     match name() {
         Some(n) => format!("AccountSwitcherTest-{n}:"),
-        None => "AccountSwitcher:".into(),
+        None => "AccountSwitcherLite:".into(),
     }
 }
 
@@ -34,7 +34,7 @@ pub fn credential_prefix() -> String {
 pub fn registry_key() -> String {
     match name() {
         Some(n) => format!(r"Software\AccountSwitcherTest\{n}"),
-        None => r"Software\AccountSwitcher".into(),
+        None => r"Software\AccountSwitcherLite".into(),
     }
 }
 
@@ -43,7 +43,7 @@ pub fn registry_key() -> String {
 pub fn run_entry() -> (String, String) {
     match name() {
         Some(_) => (format!(r"{}\Run", registry_key()), "AccountSwitcher".into()),
-        None => (r"Software\Microsoft\Windows\CurrentVersion\Run".into(), "AccountSwitcher".into()),
+        None => (r"Software\Microsoft\Windows\CurrentVersion\Run".into(), "AccountSwitcherLite".into()),
     }
 }
 
@@ -51,7 +51,7 @@ pub fn run_entry() -> (String, String) {
 pub fn instance_name() -> String {
     match name() {
         Some(n) => format!(r"Local\AccountSwitcherTest-{n}"),
-        None => r"Local\AccountSwitcherTray".into(),
+        None => r"Local\AccountSwitcherLiteTray".into(),
     }
 }
 
@@ -99,46 +99,17 @@ pub fn player_data_port() -> Option<u16> {
     std::env::var("ACCOUNTSWITCHER_RIOT_PD").ok()?.parse().ok()
 }
 
-/// Where the app installs itself: `%LOCALAPPDATA%\Programs\AccountSwitcher`. A test profile has
-/// only its own test folder, or none.
-pub fn install_dir() -> Option<PathBuf> {
-    if name().is_some() {
-        return test_dir("ACCOUNTSWITCHER_INSTALL_DIR");
-    }
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Programs").join("AccountSwitcher"))
-}
-
-/// The Start menu's programs folder: `%APPDATA%\Microsoft\Windows\Start Menu\Programs`. A test
-/// profile has only its own test folder, or none.
-pub fn start_menu_dir() -> Option<PathBuf> {
-    if name().is_some() {
-        return test_dir("ACCOUNTSWITCHER_START_MENU");
-    }
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs"))
-}
-
-/// The app's own files: `%LOCALAPPDATA%\AccountSwitcher`, which only the user (and the PC's
+/// The app's own files: `%LOCALAPPDATA%\AccountSwitcherLite`, which only the user (and the PC's
 /// administrators) can change. A test profile has only its own test folder, or none.
 pub fn data_dir() -> Option<PathBuf> {
     if name().is_some() {
         return test_dir("ACCOUNTSWITCHER_DATA_DIR");
     }
-    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("AccountSwitcher"))
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("AccountSwitcherLite"))
 }
 
 /// A file holding Deceive's release list as GitHub's API gives it, read instead of GitHub (tests
 /// only).
 pub fn deceive_releases() -> Option<PathBuf> {
     test_dir("ACCOUNTSWITCHER_DECEIVE_RELEASES")
-}
-
-/// A folder holding `latest.json` and the release files, read instead of GitHub (tests only).
-pub fn update_feed() -> Option<PathBuf> {
-    test_dir("ACCOUNTSWITCHER_UPDATE_FEED")
-}
-
-/// An extra release key to trust, as base64 (tests only).
-pub fn update_test_key() -> Option<String> {
-    name()?;
-    std::env::var("ACCOUNTSWITCHER_UPDATE_KEY").ok()
 }

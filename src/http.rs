@@ -1,4 +1,5 @@
-//! One HTTP GET through WinHTTP, shared by updates (GitHub) and ranks (the Riot Client and Riot).
+//! One HTTP request through WinHTTP, shared by the Deceive check (GitHub), ranks and the shop (the Riot
+//! Client, Riot, and valorant-api.com for skins' names and pictures).
 //! Callers keep their own list of hosts they may contact and their own wording; this only sends
 //! the request and reads the answer. Redirects are never followed here.
 
@@ -101,6 +102,15 @@ impl Session {
     }
 
     pub fn get(&self, r: &Request) -> Result<Response, Error> {
+        self.send(r, None)
+    }
+
+    /// POSTs `body`; `r.headers` names its type.
+    pub fn post(&self, r: &Request, body: &str) -> Result<Response, Error> {
+        self.send(r, Some(body.as_bytes()))
+    }
+
+    fn send(&self, r: &Request, sent: Option<&[u8]>) -> Result<Response, Error> {
         let conn = Handle(unsafe { WinHttpConnect(self.handle.0, &HSTRING::from(r.host), r.port, 0) });
         if conn.0.is_null() {
             return Err(Error::Offline);
@@ -109,7 +119,7 @@ impl Session {
         let req = Handle(unsafe {
             WinHttpOpenRequest(
                 conn.0,
-                &HSTRING::from("GET"),
+                &HSTRING::from(if sent.is_some() { "POST" } else { "GET" }),
                 &HSTRING::from(r.path),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -139,8 +149,10 @@ impl Session {
         // them is never left behind in a smaller buffer that was outgrown.
         let mut headers = Wiped(Vec::with_capacity(r.headers.len()));
         headers.0.extend(r.headers.encode_utf16());
+        let len = sent.map_or(0, |b| b.len() as u32);
+        let sent = sent.map(|b| b.as_ptr() as *const core::ffi::c_void);
         unsafe {
-            WinHttpSendRequest(req.0, (!headers.0.is_empty()).then_some(&headers.0[..]), None, 0, 0, 0)
+            WinHttpSendRequest(req.0, (!headers.0.is_empty()).then_some(&headers.0[..]), sent, len, len, 0)
                 .and_then(|_| WinHttpReceiveResponse(req.0, std::ptr::null_mut()))
         }
         .map_err(|_| Error::Offline)?;

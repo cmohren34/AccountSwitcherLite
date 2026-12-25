@@ -1,4 +1,4 @@
-//! Settings in HKCU\Software\AccountSwitcher and the "start with Windows" Run entry (a test
+//! Settings in HKCU\Software\AccountSwitcherLite and the "start with Windows" Run entry (a test
 //! profile keeps both under its own key; see `profile`).
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};

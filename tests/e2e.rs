@@ -22,11 +22,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use accountswitcher::creds::{Secret, Store};
-use accountswitcher::update::{self, Version};
+use accountswitcher::github;
 use desktop::{Child, Desktop};
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
@@ -507,19 +506,6 @@ impl Harness {
             AccessibleObjectFromWindow(self.field(i), OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut p).unwrap();
             IAccessible::from_raw(p).get_accName(&VARIANT::from(0)).map(|b| b.to_string()).unwrap_or_default()
         }
-    }
-
-    /// A copy of the app running from `exe` that this test didn't start (found by its window).
-    fn copy_running_from(&mut self, exe: &Path) -> Option<u32> {
-        let title = HSTRING::from(format!(r"Local\AccountSwitcherTest-{}", self.name));
-        let h = unsafe { FindWindowW(w!("AccountSwitcherTray"), &title) }.ok()?;
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        let image = accountswitcher::procs::scan(|_| true).into_iter().find(|p| p.pid == pid)?.image.clone()?;
-        if !self.strays.contains(&pid) {
-            self.strays.push(pid);
-        }
-        image.as_os_str().eq_ignore_ascii_case(exe.as_os_str()).then_some(pid)
     }
 
     /// Asks a copy to quit as Quit does, and waits for it.
@@ -1152,7 +1138,7 @@ fn an_earlier_switchs_error_doesnt_come_back_after_one_works() {
 // ---- Deceive ---------------------------------------------------------------------------------
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    update::hex(&update::sha256(bytes).unwrap())
+    github::hex(&github::sha256(bytes).unwrap())
 }
 
 /// The stand-in with something added: it still calls itself Deceive, but isn't the same file.
@@ -2094,6 +2080,12 @@ struct RiotState {
     hold_sign_in: bool,
     /// The client's account details name no login, so who signed in can't be checked by name.
     hide_username: bool,
+    /// Players' wins at each tier by act: player id, act, tier, wins.
+    wins: Vec<(&'static str, &'static str, u32, u32)>,
+    /// The host knows only the older way of reading the shop.
+    old_shop: bool,
+    /// The shop has a Night Market.
+    night_market: bool,
     /// Every request: its path, then whether it carried the right credentials.
     requests: Vec<(String, bool)>,
 }
@@ -2125,7 +2117,21 @@ impl FakeRiotApi {
                         Ok(n) => raw.extend_from_slice(&buf[..n]),
                     }
                 }
-                let text = String::from_utf8_lossy(&raw).to_string();
+                // A body, when there is one, may arrive after its headers.
+                let head = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |i| i + 4);
+                let length = String::from_utf8_lossy(&raw[..head]).lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                });
+                while raw.len() < head + length.unwrap_or(0) {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let sent = String::from_utf8_lossy(&raw[head..]).to_string();
+                let text = String::from_utf8_lossy(&raw[..head]).to_string();
+                let posted = text.starts_with("POST ");
                 let path = text.split(' ').nth(1).unwrap_or("").to_string();
                 let header = |name: &str| {
                     text.lines().find_map(|l| {
@@ -2149,8 +2155,20 @@ impl FakeRiotApi {
                     });
                     let league_auth = header("Authorization")
                         == Some(format!("Basic {}", base64(format!("riot:{LEAGUE_PASSWORD}").as_bytes())));
-                    let local = !path.starts_with("/mmr/") && !path.starts_with("/content-service/");
-                    let ok = league_auth || if local { local_auth } else { riot_auth };
+                    let local = !["/mmr/", "/content-service/", "/store/"].iter().any(|p| path.starts_with(p));
+                    // The site that names skins must never be sent anyone's tokens.
+                    let asset = path.starts_with("/v1/weapons/") || path.starts_with("/weaponskinlevels/");
+                    let bare = !text.contains("access-")
+                        && !text.contains("entitlement-")
+                        && header("Authorization").is_none();
+                    let ok = league_auth
+                        || if asset {
+                            bare
+                        } else if local {
+                            local_auth
+                        } else {
+                            riot_auth
+                        };
                     let my_league = me.and_then(|p| p.league.clone());
                     let answer = match path.as_str() {
                         _ if !ok => (401, "{}".to_string()),
@@ -2198,6 +2216,33 @@ impl FakeRiotApi {
                         "/content-service/v3/content" => (200, format!(
                             "{{\"DisabledIDs\":[],\"Seasons\":[{{\"ID\":\"{ACT_BEFORE}\",\"Type\":\"act\",\"IsActive\":false}},{{\"ID\":\"{ACT_NOW}\",\"Type\":\"act\",\"IsActive\":true}}],\"Events\":[]}}"
                         )),
+                        p if p.starts_with("/v1/weapons/skinlevels/") => match p.rsplit('/').next() {
+                            Some(id) if id == SKIN_UNKNOWN => (404, "{\"status\":404}".to_string()),
+                            Some(id) => (200, format!("{{\"status\":200,\"data\":{{\"uuid\":\"{id}\",\"displayName\":\"Skin {}\"}}}}", &id[35..])),
+                            None => (404, "{}".to_string()),
+                        },
+                        p if p.starts_with("/weaponskinlevels/") => (200, String::new()),
+                        p if p.starts_with("/store/") => {
+                            let mine = me.is_some_and(|m| p.ends_with(&m.puuid));
+                            let v3 = p.starts_with("/store/v3/storefront/") && posted && sent == "{}"
+                                && header("Content-Type").as_deref() == Some("application/json");
+                            let v2 = p.starts_with("/store/v2/storefront/") && !posted;
+                            match (mine, p.starts_with("/store/v1/wallet/")) {
+                                (false, _) => (400, "{}".to_string()),
+                                (true, true) => (200, format!("{{\"Balances\":{{\"{VP}\":1250,\"e59aa87c-4cbf-517a-5983-6e81511be9b7\":40}}}}")),
+                                (true, false) if (v3 && !st.old_shop) || (v2 && st.old_shop) => (200, storefront(st.night_market)),
+                                _ => (404, "{}".to_string()),
+                            }
+                        }
+                        p if p.starts_with("/mmr/v1/players/") && !p.contains("/competitiveupdates") => {
+                            let id = &p["/mmr/v1/players/".len()..];
+                            let acts: Vec<String> = st.wins.iter().filter(|w| w.0 == id).map(|(_, act, tier, wins)| format!(
+                                "\"{act}\":{{\"SeasonID\":\"{act}\",\"CompetitiveTier\":3,\"WinsByTier\":{{\"0\":2,\"{tier}\":{wins}}}}}"
+                            )).collect();
+                            let never = "\"0f000000-0000-4000-8000-0000000000a0\":{\"CompetitiveTier\":0,\"WinsByTier\":null}".to_string();
+                            let acts = if acts.is_empty() { vec![never] } else { acts };
+                            (200, format!("{{\"Version\":1,\"QueueSkills\":{{\"competitive\":{{\"SeasonalInfoBySeasonID\":{{{}}}}}}}}}", acts.join(",")))
+                        }
                         p if p.starts_with("/mmr/v1/players/") => {
                             let id = p["/mmr/v1/players/".len()..].split('/').next().unwrap_or("");
                             match (st.history_fails, st.players.iter().find(|x| x.puuid == id)) {
@@ -2218,11 +2263,16 @@ impl FakeRiotApi {
                     st.requests.push((path.clone(), ok));
                     answer
                 };
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                let body = if status == 200 && path.starts_with("/weaponskinlevels/") {
+                    include_bytes!("../assets/ranks/13.png").to_vec()
+                } else {
+                    body.into_bytes()
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(&[head.into_bytes(), body].concat());
             }
         });
         // The stand-in client writes the lockfile when it starts, naming this API.
@@ -2239,6 +2289,12 @@ impl FakeRiotApi {
         h.set_env("ACCOUNTSWITCHER_VALORANT_LOG", &log.display().to_string());
         h.set_env("ACCOUNTSWITCHER_RIOT_PD", &port.to_string());
         FakeRiotApi { state, port }
+    }
+
+    /// Requests so far whose path starts with `path`, and whether each carried what it should.
+    fn asked(&self, path: &str) -> Vec<bool> {
+        let st = self.state.lock().unwrap();
+        st.requests.iter().filter(|(p, _)| p.starts_with(path)).map(|r| r.1).collect()
     }
 
     fn player(&self, username: &str, puuid: &str, matches: Vec<(&'static str, u32, u32)>) {
@@ -2296,6 +2352,11 @@ impl Harness {
                 (wide.len() * 2) as u32,
             );
         }
+    }
+
+    /// The peak tier kept for `nickname`.
+    fn peak_record(&self, nickname: &str) -> Option<String> {
+        self.get(&format!(r"{}\Peaks", self.reg_key()), &nickname.to_lowercase())
     }
 
     /// The League record kept for `nickname`.
@@ -2375,6 +2436,134 @@ fn each_account_shows_its_rank_once_it_has_signed_in() {
     assert!(wait(5, || !h.has("Sign in to Main")));
     assert!(h.rank_record("Main").is_none());
 }
+
+/// Episode 4 Act 3, before Ascendant was added.
+const ACT_OLD: &str = "3e47230a-463c-a301-eb7d-67bb60357d4f";
+
+#[test]
+fn the_peak_rank_counts_old_acts_as_they_are_numbered_today() {
+    let mut h = Harness::new("peaks");
+    let riot = FakeRiotApi::start(&mut h);
+    riot.player("sample-daily", DAILY_ID, vec![(ACT_NOW, 13, 45)]);
+    riot.player("sample-alt", SMURF_ID, vec![(ACT_BEFORE, 20, 10)]);
+    // Daily was Immortal 2 (22 then, 25 now) and later Ascendant 3 (23); it never won as Radiant.
+    // Smurf's old Diamond 3 is numbered as it was. Far never played ranked.
+    riot.state.lock().unwrap().wins = vec![
+        (DAILY_ID, ACT_OLD, 22, 4),
+        (DAILY_ID, ACT_BEFORE, 23, 9),
+        (DAILY_ID, ACT_NOW, 27, 0),
+        (SMURF_ID, ACT_OLD, 20, 1),
+    ];
+    riot.player("sample-far", STRANGER_ID, vec![]);
+    h.add_account("Daily", "sample-daily", "made-up-1");
+    h.add_account("Smurf", "sample-alt", "made-up-2");
+    h.add_account("Far", "sample-far", "made-up-3");
+    h.set_rank_record("Smurf", &format!("{SMURF_ID} eu"));
+    h.set_rank_record("Far", &format!("{STRANGER_ID} eu"));
+    h.launch(&["--open"]);
+    h.press("Sign in to Daily");
+    assert!(wait(60, || h.record("signin.txt").lines().count() == 1), "nothing was submitted");
+    assert!(wait(30, || h.peak_record("Smurf").is_some()), "no peak was read");
+    h.reopen();
+    assert_eq!(h.row_value("Daily"), "Last used, Gold 2, 45 RR, peak Immortal 2");
+    assert_eq!(h.row_value("Smurf"), "Unranked, peak Diamond 3");
+    assert_eq!(h.row_value("Far"), "Unranked");
+    assert_eq!(h.peak_record("Far"), None);
+
+    // A renamed account keeps its peak; a removed one takes it along.
+    h.press("Edit Daily");
+    assert!(wait(5, || h.view().as_deref() == Some("Edit account")));
+    h.type_into(0, "Main");
+    h.press("Save");
+    assert!(wait(5, || h.has("Sign in to Main")), "{:?}", h.names());
+    assert_eq!((h.peak_record("Main").as_deref(), h.peak_record("Daily")), (Some("25"), None));
+    h.press("Edit Main");
+    assert!(wait(5, || h.has("Remove \u{201C}Main\u{201D}")));
+    h.press("Remove \u{201C}Main\u{201D}");
+    h.press("Click again to remove \u{201C}Main\u{201D}");
+    assert!(wait(5, || !h.has("Sign in to Main")));
+    assert_eq!(h.peak_record("Main"), None);
+}
+
+// ---- The shop -------------------------------------------------------------------------------
+
+const VP: &str = "85ad13f7-3d1b-5128-9eb2-7cd8ee0b5741";
+/// A skin on offer that the site naming skins doesn't know.
+const SKIN_UNKNOWN: &str = "bbbbbbbb-0000-4000-8000-000000000004";
+
+/// A shop of skins 1 to 4, with 5 at a discount in the Night Market.
+fn storefront(night: bool) -> String {
+    let offer = |n: u32, price: u32| {
+        let id = format!("bbbbbbbb-0000-4000-8000-00000000000{n}");
+        format!("{{\"OfferID\":\"{id}\",\"IsDirectPurchase\":true,\"Cost\":{{\"{VP}\":{price}}},\"Rewards\":[{{\"ItemTypeID\":\"t\",\"ItemID\":\"{id}\",\"Quantity\":1}}]}}")
+    };
+    let daily: Vec<String> = (1..=4).map(|n| offer(n, 1000 * n + 775)).collect();
+    let bonus = format!(
+        ",\"BonusStore\":{{\"BonusStoreOffers\":[{{\"BonusOfferID\":\"x\",\"Offer\":{},\"DiscountPercent\":30,\"DiscountCosts\":{{\"{VP}\":1243}},\"IsSeen\":true}}],\"BonusStoreRemainingDurationInSeconds\":540000}}",
+        offer(5, 1775)
+    );
+    format!(
+        "{{\"SkinsPanelLayout\":{{\"SingleItemOffers\":[],\"SingleItemStoreOffers\":[{}],\"SingleItemOffersRemainingDurationInSeconds\":18770}}{}}}",
+        daily.join(","),
+        if night { &bonus } else { "" }
+    )
+}
+
+#[test]
+fn the_shop_shows_the_signed_in_players_offers() {
+    let mut h = Harness::new("shop");
+    let riot = FakeRiotApi::start(&mut h);
+    riot.player("sample-daily", DAILY_ID, vec![(ACT_NOW, 13, 45)]);
+    h.add_account("Daily", "sample-daily", "made-up-1");
+    h.launch(&["--open"]);
+    let open = |h: &Harness| {
+        h.press("Daily shop");
+        assert!(wait(5, || h.view().as_deref() == Some("Shop")));
+        assert!(wait(30, || !h.status().starts_with("Loading")), "still loading");
+        h.status()
+    };
+    // Nobody is signed in: it says so, and asks nobody anything.
+    assert!(open(&h).starts_with("Sign in to an account first."), "{}", h.status());
+    assert!(riot.asked("/store/").is_empty());
+    h.press("Back from Shop");
+    assert!(wait(5, || h.has("Sign in to Daily")));
+
+    h.press("Sign in to Daily");
+    assert!(wait(60, || h.record("signin.txt").lines().count() == 1), "nothing was submitted");
+    assert!(wait(30, || h.rank_record("Daily").is_some()), "the player id wasn't learned");
+    h.reopen();
+    let daily = "Shop of Daily. Balance 1,250 VP. Resets in 5h 12m: \
+                 Skin 1, 1,775 VP; Skin 2, 2,775 VP; Skin 3, 3,775 VP; Unknown skin, 4,775 VP";
+    assert_eq!(open(&h), daily);
+    assert_eq!(h.names(), ["Back from Shop"], "nothing in the shop can be pressed");
+    let named = riot.asked("/v1/weapons/skinlevels/");
+    let pictured = riot.asked("/weaponskinlevels/");
+    assert_eq!((named.len(), pictured.len()), (4, 4));
+    assert!(named.iter().chain(&pictured).all(|ok| *ok), "tokens went to the site that names skins");
+    assert!(riot.asked("/store/").iter().all(|ok| *ok));
+
+    // Opened again, skins already known aren't asked about; the Night Market shows while it is on;
+    // and a host that knows only the older request still answers.
+    {
+        let mut st = riot.state.lock().unwrap();
+        st.night_market = true;
+        st.old_shop = true;
+    }
+    h.press("Back from Shop");
+    assert!(wait(5, || h.has("Sign in to Daily")));
+    let night = ". Night Market, ends in 6d 6h: Skin 5, 1,243 VP \u{00B7} was 1,775 VP";
+    assert_eq!(open(&h), format!("{daily}{night}"));
+    assert_eq!(riot.asked("/v1/weapons/skinlevels/").len(), 4 + 2, "only the unknown skin and the new one");
+    assert_eq!(riot.asked("/weaponskinlevels/").len(), 4 + 1);
+
+    // The shop is VALORANT's: with League chosen, the way to it goes.
+    h.press("Back from Shop");
+    assert!(wait(5, || h.has("Daily shop")));
+    h.choose_launch("League of Legends");
+    assert!(wait(5, || !h.has("Daily shop")), "{:?}", h.names());
+}
+
+// ---- League and TFT -------------------------------------------------------------------------
 
 #[test]
 fn league_and_tft_ranks_show_for_the_game_chosen() {
@@ -2580,8 +2769,6 @@ fn a_lockfile_left_by_a_closed_client_is_ignored() {
     assert!(riot.state.lock().unwrap().requests.is_empty(), "the old client's password went to whoever has its port");
 }
 
-// ---- Installing and updating ------------------------------------------------------------------
-
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -2594,368 +2781,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A throwaway release key: (public key as the app takes it, a signer).
-struct Key(BCRYPT_KEY_HANDLE);
-
-impl Key {
-    fn new() -> Key {
-        unsafe {
-            let mut alg = BCRYPT_ALG_HANDLE::default();
-            BCryptOpenAlgorithmProvider(
-                &mut alg,
-                BCRYPT_ECDSA_P256_ALGORITHM,
-                None,
-                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
-            )
-            .ok()
-            .unwrap();
-            let mut key = BCRYPT_KEY_HANDLE::default();
-            BCryptGenerateKeyPair(alg, &mut key, 256, 0).ok().unwrap();
-            BCryptFinalizeKeyPair(key, 0).ok().unwrap();
-            Key(key)
-        }
-    }
-
-    fn public(&self) -> String {
-        let mut blob = vec![0u8; 256];
-        let mut len = 0u32;
-        unsafe { BCryptExportKey(self.0, None, BCRYPT_ECCPUBLIC_BLOB, Some(&mut blob), &mut len, 0).ok().unwrap() };
-        base64(&blob[..len as usize])
-    }
-
-    fn sign(&self, data: &[u8]) -> String {
-        let hash = update::sha256(data).unwrap();
-        let mut sig = vec![0u8; 64];
-        let mut len = 0u32;
-        unsafe { BCryptSignHash(self.0, None, &hash, Some(&mut sig), &mut len, BCRYPT_FLAGS(0)).ok().unwrap() };
-        base64(&sig[..len as usize])
-    }
-}
-
-/// This build with its version resource changed to `v`, standing in for a newer release.
-fn build_as(v: Version) -> Vec<u8> {
-    let mut exe = std::fs::read(APP).unwrap();
-    let at = exe.windows(4).position(|w| w == [0xBD, 0x04, 0xEF, 0xFE]).expect("VS_FIXEDFILEINFO");
-    let ms = ((v.0 as u32) << 16 | v.1 as u32).to_le_bytes();
-    let ls = ((v.2 as u32) << 16).to_le_bytes();
-    exe[at + 8..at + 12].copy_from_slice(&ms);
-    exe[at + 12..at + 16].copy_from_slice(&ls);
-    exe
-}
-
-/// A release feed in `dir`: `v` as the latest release, with its files signed by `key`. `minimum`:
-/// the version its signed list says every older copy must update from (release.ps1 -Mandatory sets
-/// it to `v`).
-fn publish(dir: &Path, v: Version, exe: &[u8], key: &Key, minimum: Option<Version>) {
-    std::fs::create_dir_all(dir).unwrap();
-    let name = update::exe_name(v);
-    let hash = update::hex(&update::sha256(exe).unwrap());
-    let mut sums = format!("{hash} *{name}\n");
-    if let Some(m) = minimum {
-        sums += &format!("{}{m}\n", update::MINIMUM_LINE);
-    }
-    std::fs::write(dir.join(&name), exe).unwrap();
-    std::fs::write(dir.join("SHA256SUMS.txt"), &sums).unwrap();
-    std::fs::write(dir.join("SHA256SUMS.txt.sig"), key.sign(sums.as_bytes()) + "\n").unwrap();
-    std::fs::write(dir.join("latest.json"), format!("{{\"tag_name\": \"v{v}\"}}")).unwrap();
-}
-
-fn next(v: Version) -> Version {
-    Version(v.0, v.1 + 1, 0)
-}
-
-/// Installs this build into the test's install folder and points the app at a feed.
-fn installed(h: &mut Harness, key: &Key) -> PathBuf {
-    let dir = h.root.join("install");
-    let exe = dir.join("accountswitcher.exe");
-    copy(APP, &exe);
-    h.set_env("ACCOUNTSWITCHER_INSTALL_DIR", &dir.display().to_string());
-    h.set_env("ACCOUNTSWITCHER_UPDATE_FEED", &h.root.join("feed").display().to_string());
-    h.set_env("ACCOUNTSWITCHER_UPDATE_KEY", &key.public());
-    exe
-}
-
-/// The copy running from `exe` other than `pid`, once there is one.
-fn restarted(h: &mut Harness, exe: &Path, pid: u32) -> Option<u32> {
-    let mut found = None;
-    wait(20, || {
-        found = h.copy_running_from(exe).filter(|p| *p != pid);
-        found.is_some()
-    });
-    found
-}
-
-#[test]
-fn installs_a_mandatory_release_in_the_background_soon_after_it_is_published() {
-    let mut h = Harness::new("update");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    let child = h.spawn(&exe, &[]);
-    let pid = child.pid;
-    h.app = Some(child);
-    assert!(wait(20, || h.window(pid, "AccountSwitcherPanel").is_some()));
-    // Nothing released yet; then a mandatory release appears while the app runs, with nobody
-    // touching it.
-    std::thread::sleep(Duration::from_secs(2));
-    let new = next(Version::current());
-    let build = build_as(new);
-    publish(&h.root.join("feed"), new, &build, &key, Some(new));
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "the old copy didn't make way");
-    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
-    assert_eq!(update::file_version(&exe), Some(new));
-    assert_eq!(std::fs::read(&exe).unwrap(), build);
-    let panel = h.window(restarted, "AccountSwitcherPanel").expect("the updated copy's panel");
-    assert!(!unsafe { IsWindowVisible(panel) }.as_bool(), "a background update opened the panel");
-    assert!(wait(10, || !exe.with_extension("exe.old").exists()), "the replaced copy was left behind");
-    assert!(h.quit_copy(restarted));
-}
-
-#[test]
-fn an_update_that_cant_restart_the_app_says_so_when_the_panel_opens() {
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut h = Harness::new("updatestuck");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(new));
-    let child = h.spawn(&exe, &["--open"]);
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    assert!(wait(20, || update::file_version(&exe) == Some(new)), "the update wasn't installed");
-    // Something holds the new copy, so Windows can't start it.
-    let mut held = None;
-    assert!(wait(10, || {
-        held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).ok();
-        held.is_some()
-    }));
-    h.key(0x1B); // Escape closes the panel, and the app tries to restart
-    assert!(wait(5, || !h.panel_open()));
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app ended without starting the new copy");
-    assert!(h.open_by_tray());
-    assert!(h.status().contains("Quit and start it again"), "status: {:?}", h.status());
-    drop(held);
-}
-
-#[test]
-fn waits_until_the_panel_is_closed_to_restart_into_an_update() {
-    let mut h = Harness::new("updatewait");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(new));
-    let child = h.spawn(&exe, &["--open"]);
-    let pid = child.pid;
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    // The new version is put in place, but the copy in use keeps running.
-    assert!(wait(20, || update::file_version(&exe) == Some(new)), "the update wasn't installed");
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "it restarted while the panel was open");
-    h.key(0x1B); // Escape closes the panel
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(20)), "it didn't restart once the panel closed");
-    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
-    assert!(h.quit_copy(restarted));
-}
-
-#[test]
-fn an_update_waits_for_the_rank_read_after_a_switch() {
-    let mut h = Harness::new("updaterank");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    let riot = FakeRiotApi::start(&mut h);
-    riot.player("sample-daily", DAILY_ID, vec![(ACT_NOW, 13, 45)]);
-    h.add_account("Daily", "sample-daily", "made-up-1");
-    riot.state.lock().unwrap().hold_sign_in = true;
-    let child = h.spawn(&exe, &["--open"]);
-    let pid = child.pid;
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    h.press("Sign in to Daily");
-    assert!(wait(60, || h.record("signin.txt").lines().count() == 1), "nothing was submitted");
-    // A mandatory release arrives while the app waits for the player to finish signing in.
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(new));
-    assert!(wait(20, || update::file_version(&exe) == Some(new)), "the update wasn't installed");
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "it restarted while a rank was being read");
-    riot.state.lock().unwrap().hold_sign_in = false;
-    assert!(
-        wait(30, || h.rank_record("Daily") == Some(format!("{DAILY_ID} eu 13 45"))),
-        "{:?}",
-        h.rank_record("Daily")
-    );
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "it didn't restart once the read ended");
-    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
-    assert!(h.quit_copy(restarted));
-}
-
-#[test]
-fn an_update_asked_for_during_a_switch_waits_for_it_to_finish() {
-    let mut h = Harness::new("updateasked");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    let riot = FakeRiotApi::start(&mut h);
-    riot.player("sample-daily", DAILY_ID, vec![(ACT_NOW, 13, 45)]);
-    h.add_account("Daily", "sample-daily", "made-up-1");
-    riot.state.lock().unwrap().hold_sign_in = true;
-    // The client takes a while to open, so the version is clicked while the switch is running.
-    h.set_env("FAKERIOT_MODE", "slow");
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(Version::current()));
-    let child = h.spawn(&exe, &["--open"]);
-    let pid = child.pid;
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    h.press("Sign in to Daily");
-    assert!(wait(5, || !h.panel_open()));
-    // Starting the installed copy again opens the running one's panel.
-    assert!(h.spawn(&exe, &[]).wait(Duration::from_secs(10)));
-    assert!(wait(10, || h.panel_open()), "the panel didn't open");
-    h.press("Settings");
-    assert!(wait(5, || h.view().as_deref() == Some("Settings")), "{:?}", h.view());
-    let check = format!("Version {}. Check for updates", Version::current());
-    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
-    h.press(&check);
-    assert!(wait(20, || update::file_version(&exe) == Some(new)), "the update wasn't installed");
-    // It neither quits the switch halfway nor the rank read that follows it.
-    let app = h.app.as_ref().unwrap();
-    assert!(wait(60, || app.wait(Duration::ZERO) || h.record("signin.txt").lines().count() == 1));
-    assert_eq!(h.record("signin.txt").lines().count(), 1, "it restarted in the middle of the switch");
-    // While it waits, Settings says the update is ready, not that it is still checking.
-    if !h.panel_open() {
-        assert!(h.open_by_tray(), "the panel didn't open");
-        h.press("Settings");
-    }
-    let ready = "Update ready. AccountSwitcher restarts soon";
-    assert!(wait(5, || h.has(ready)), "{:?}", h.names());
-    std::thread::sleep(Duration::from_secs(4));
-    assert!(!app.wait(Duration::ZERO), "it restarted while a rank was being read");
-    riot.state.lock().unwrap().hold_sign_in = false;
-    assert!(
-        wait(30, || h.rank_record("Daily") == Some(format!("{DAILY_ID} eu 13 45"))),
-        "{:?}",
-        h.rank_record("Daily")
-    );
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "it didn't restart once the read ended");
-    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
-    assert!(h.quit_copy(restarted));
-}
-
-#[test]
-fn a_release_that_isnt_mandatory_is_installed_only_when_asked() {
-    let mut h = Harness::new("optional");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    // The newest mandatory version is the one already running, as when release.ps1 carries the
-    // previous minimum over to a release made without -Mandatory.
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &key, Some(Version::current()));
-    let before = std::fs::read(&exe).unwrap();
-    let child = h.spawn(&exe, &["--settings"]);
-    let pid = child.pid;
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    std::thread::sleep(Duration::from_secs(4));
-    assert_eq!(std::fs::read(&exe).unwrap(), before, "a release that isn't mandatory installed itself");
-    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app restarted");
-    // Clicking the version installs it.
-    let check = format!("Version {}. Check for updates", Version::current());
-    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
-    h.press(&check);
-    assert!(h.app.as_ref().unwrap().wait(Duration::from_secs(30)), "asking didn't install it");
-    let restarted = restarted(&mut h, &exe, pid).expect("the updated copy didn't start");
-    assert_eq!(update::file_version(&exe), Some(new));
-    assert!(h.quit_copy(restarted));
-}
-
-#[test]
-fn refuses_an_update_signed_by_another_key() {
-    let mut h = Harness::new("badsig");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    // Even one that says it is mandatory.
-    let new = next(Version::current());
-    publish(&h.root.join("feed"), new, &build_as(new), &Key::new(), Some(new));
-    let before = std::fs::read(&exe).unwrap();
-    let child = h.spawn(&exe, &["--settings"]);
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    // The background check refuses it quietly; asking shows why.
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(std::fs::read(&exe).unwrap(), before, "the installed copy changed");
-    let check = format!("Version {}. Check for updates", Version::current());
-    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
-    h.press(&check);
-    assert!(wait(20, || h.status().contains("couldn't be verified")), "status: {:?}", h.status());
-    assert!(!h.app.as_ref().unwrap().wait(Duration::ZERO), "the app quit");
-    assert_eq!(std::fs::read(&exe).unwrap(), before, "the installed copy changed");
-}
-
-#[test]
-fn says_when_it_is_up_to_date() {
-    let mut h = Harness::new("current");
-    let key = Key::new();
-    let exe = installed(&mut h, &key);
-    publish(&h.root.join("feed"), Version::current(), &std::fs::read(APP).unwrap(), &key, None);
-    let child = h.spawn(&exe, &["--settings"]);
-    h.app = Some(child);
-    assert!(wait(20, || h.panel_open()));
-    let check = format!("Version {}. Check for updates", Version::current());
-    assert!(wait(10, || h.has(&check)), "{:?}", h.names());
-    h.press(&check);
-    let done = format!("Version {}, up to date. Check for updates", Version::current());
-    assert!(wait(20, || h.has(&done)), "{:?}", h.names());
-    assert!(!h.names().iter().any(|n| n.starts_with("Update to")));
-}
-
-#[test]
-fn a_downloaded_copy_installs_itself() {
-    let mut h = Harness::new("selfinstall");
-    let download = h.root.join(r"Downloads\AccountSwitcher-download.exe");
-    copy(APP, &download);
-    // Files in the download folder named like DLLs the app uses are never loaded.
-    for dll in ["version.dll", "winhttp.dll", "dwrite.dll", "propsys.dll", "VCRUNTIME140.dll"] {
-        std::fs::write(download.with_file_name(dll), b"not a DLL").unwrap();
-    }
-    let dir = h.root.join("install");
-    h.set_env("ACCOUNTSWITCHER_INSTALL_DIR", &dir.display().to_string());
-    let start_menu = h.root.join("Start Menu");
-    h.set_env("ACCOUNTSWITCHER_START_MENU", &start_menu.display().to_string());
-    let first = h.spawn(&download, &[]);
-    assert!(first.wait(Duration::from_secs(20)), "the downloaded copy kept running");
-    assert_eq!(first.exit_code(), Some(0));
-    let exe = dir.join("accountswitcher.exe");
-    let mut pid = None;
-    assert!(wait(20, || {
-        pid = h.copy_running_from(&exe);
-        pid.is_some()
-    }));
-    assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(APP).unwrap());
-    // Windows search finds it in the Start menu, and opening it from there shows the panel.
-    let link = start_menu.join("AccountSwitcher.lnk");
-    assert!(wait(10, || link.exists()), "no Start menu shortcut");
-    let (target, args) = shortcut(&link);
-    assert!(target.eq_ignore_ascii_case(&exe.display().to_string()), "{target}");
-    assert_eq!(args, "--open");
-    assert!(h.quit_copy(pid.unwrap()));
-}
-
-/// A shortcut's target and arguments.
-fn shortcut(link: &Path) -> (String, String) {
-    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
-        sl.cast::<IPersistFile>().unwrap().Load(&HSTRING::from(link.as_os_str()), STGM_READ).unwrap();
-        let (mut target, mut args) = ([0u16; 520], [0u16; 520]);
-        sl.GetPath(&mut target, std::ptr::null_mut(), 0).unwrap();
-        sl.GetArguments(&mut args).unwrap();
-        let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
-        (text(&target), text(&args))
-    }
-}
+// ---- Starting ----------------------------------------------------------------------------------
 
 #[test]
 fn a_second_start_opens_the_running_copy() {

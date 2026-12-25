@@ -152,10 +152,10 @@ fn set_tags(old: &str, new: &str, tags: &[String]) {
 
 // ---- Saved accounts ---------------------------------------------------------------------------
 //
-// A saved account lives in six places: its credential (nickname, username, password), its place
+// A saved account lives in seven places: its credential (nickname, username, password), its place
 // in `AccountOrder`, its game tags in `AccountTags`, `LastAccount` when it was the last one signed
-// in to, its player id and VALORANT rank under `Ranks`, and its League and TFT ranks under
-// `LeagueRanks`. Only these functions change them, so they stay in step, and they all match
+// in to, its player id and VALORANT rank under `Ranks`, its highest one under `Peaks`, and
+// its League and TFT ranks under `LeagueRanks`. Only these functions change them, so they stay in step, and they all match
 // nicknames the one way Credential Manager does: ignoring case.
 
 /// Whether two nicknames name the same account.
@@ -171,6 +171,8 @@ pub struct Saved {
     pub tags: Vec<String>,
     /// Its player id, and its rank once one was read.
     pub record: Option<rank::Record>,
+    /// The highest VALORANT tier it ever held, once read.
+    pub peak: Option<u32>,
     /// Its League region and League and TFT ranks, once it was signed in to the League client.
     pub league: Option<rank::LeagueRecord>,
 }
@@ -183,6 +185,7 @@ pub fn list(store: &Store) -> (Vec<Saved>, Option<String>) {
         .into_iter()
         .map(|a| Saved {
             record: rank::load(&a.nickname),
+            peak: rank::load_peak(&a.nickname),
             league: rank::load_league(&a.nickname),
             tags: tags_in(&tags, &a.nickname),
             nickname: a.nickname,
@@ -286,6 +289,9 @@ pub fn keep_ranks(store: &Store, reading: &rank::Reading, bind: Option<&str>) {
             record.rank = found.rank;
         }
         rank::save(&nickname, &record);
+        if let Some(peak) = found.peak {
+            rank::save_peak(&nickname, peak);
+        }
     }
     // The League client's region is learned for the player signed in to it; the others it read were
     // asked for because their region was already known.

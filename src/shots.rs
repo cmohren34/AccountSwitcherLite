@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use accountswitcher::rank::{Ladder, Rank};
+use accountswitcher::shop::{Item, Shop};
 
 use windows::core::{GUID, HSTRING};
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED;
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 
 use crate::gfx::{Gfx, Paint, Rgb, Theme};
-use crate::panel::{Account, Act, Drag, Form, Menu, Ui, Updates, View, FOOT_H, ROWS_TOP, WIDTH};
+use crate::panel::{Account, Act, Drag, Form, Menu, ShopPage, Ui, View, FOOT_H, ROWS_TOP, WIDTH};
 
 fn account(nickname: &str, username: &str) -> Account {
     Account {
@@ -20,6 +21,7 @@ fn account(nickname: &str, username: &str) -> Account {
         username: username.into(),
         known: false,
         rank: None,
+        peak: None,
         solo: None,
         tft: None,
         tags: Vec::new(),
@@ -41,6 +43,33 @@ fn tagged(mut a: Account, tags: &[&str]) -> Account {
     a
 }
 
+/// A shop of made-up offers; pictures are the PNGs in `dir`, if there are any.
+fn sample_shop(dir: &Path, night: bool) -> Shop {
+    let mut pictures: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    pictures.sort();
+    let item = |i: usize, name: &str, price: u64, was: Option<u64>| Item {
+        id: format!("sample-{i}"),
+        name: Some(name.into()),
+        picture: pictures.get(i % pictures.len().max(1)).and_then(|p| std::fs::read(p).ok()),
+        price,
+        was,
+    };
+    Shop {
+        puuid: String::new(),
+        vp: Some(1250),
+        daily: vec![
+            item(0, "Prime Vandal", 1775, None),
+            item(1, "Gaia\u{2019}s Vengeance Marshal", 1775, None),
+            item(2, "Orion Frenzy", 1275, None),
+            item(3, "Hack", 4350, None),
+        ],
+        daily_left: 18_765,
+        night: if night { (0..6).map(|i| item(i, "Libretto Stinger", 1243, Some(1775))).collect() } else { Vec::new() },
+        night_left: 540_000,
+        read_at: std::time::Instant::now(),
+    }
+}
+
 fn sample() -> Ui {
     let mut ui = Ui::new();
     ui.accounts = vec![
@@ -51,7 +80,9 @@ fn sample() -> Ui {
         // Shown only while League of Legends is chosen.
         tagged(league(account("Flex queue", "sample-flex"), (6, 4, 12), (9, 0, 312)), &["LOL", "TFT"]),
     ];
-    ui.updates = Updates::Idle;
+    ui.accounts[0].peak = Some(20);
+    ui.accounts[1].peak = Some(23);
+    ui.accounts[2].peak = Some(27);
     ui.last = Some("Smurf".into());
     ui.launch = Some("valorant.live".into());
     ui.startup = true;
@@ -251,13 +282,8 @@ pub fn run(dir: &str) {
     shots.push(("16-edit-remove-hover-150pct", u, dark, 1.5));
     let mut u = sample();
     u.view = View::Settings;
-    u.updates = Updates::Checking;
-    shots.push(("17-settings-checking", u, light, 1.0));
-    let mut u = sample();
-    u.view = View::Settings;
-    u.updates = Updates::Ready;
     u.deceive_choosing = true;
-    shots.push(("17b-settings-update-ready-choosing-deceive", u, dark, 1.0));
+    shots.push(("17b-settings-choosing-deceive", u, dark, 1.0));
 
     let deceive = r"C:\Users\someone\AppData\Local\AccountSwitcher\Deceive\25dc5427affed66a\Deceive.exe";
     let chosen = |mut u: Ui| {
@@ -412,6 +438,26 @@ pub fn run(dir: &str) {
     let mut u = sample();
     u.launch = Some("league_of_legends.live".into());
     shots.push(("55-main-league-150pct", u, dark, 1.5));
+    for (name, look, night, scale) in [
+        ("58-shop-dark", dark, false, 2.0),
+        ("59-shop-light", light, false, 1.0),
+        ("60-shop-night-150pct", dark, true, 1.5),
+    ] {
+        let mut u = sample();
+        u.view = View::Shop;
+        u.shop = ShopPage::Ready(sample_shop(&dir.join("skins"), night), Some("Smurf".into()));
+        shots.push((name, u, look, scale));
+    }
+    let mut u = sample();
+    u.view = View::Shop;
+    shots.push(("61-shop-loading", u, dark, 1.0));
+    let mut u = sample();
+    u.view = View::Shop;
+    u.shop = ShopPage::Failed(accountswitcher::shop::NOBODY.into());
+    shots.push(("62-shop-nobody", u, dark, 1.0));
+    let mut u = sample();
+    u.hover = Some(Act::Shop);
+    shots.push(("63-main-shop-hover", u, dark, 2.0));
     // The README's pictures (docs/flyout.png, docs/settings.png, docs/add.png), at 2x so they stay
     // sharp. A fifth shown account brings the main panel close to the others' height; the shorter
     // panels' footers are drawn lower, so the README shows all three panels at exactly one size.

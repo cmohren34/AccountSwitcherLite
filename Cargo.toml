@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2021"
 description = "Tray app that signs the Riot Client in to a saved account"
 license = "MIT"
-repository = "https://github.com/ahizechi/AccountSwitcher"
+repository = "https://github.com/cmohren34/AccountSwitcherLite"
 publish = false
 
 [lib]
@@ -13,10 +13,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "accountswitcher"
 path = "src/main.rs"
-
-[[bin]]
-name = "asctl"
-path = "src/bin/asctl.rs"
 
 # A stand-in Riot Client and game for the end-to-end tests. Never shipped.
 [[bin]]

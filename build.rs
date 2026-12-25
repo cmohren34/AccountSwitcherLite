@@ -1,6 +1,6 @@
 // Compiles res/accountswitcher.rc (icon, manifest, and version information from Cargo.toml) with
 // the Windows SDK's rc.exe and links it into the tray app. Without rc.exe on PATH (load
-// scripts/env.ps1) the build continues without them, and such a build can't be updated.
+// scripts/env.ps1) the build continues without them.
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -28,11 +28,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "AccountSwitcher"
+            VALUE "FileDescription", "AccountSwitcher Lite"
             VALUE "FileVersion", "{version}"
             VALUE "InternalName", "accountswitcher"
             VALUE "OriginalFilename", "accountswitcher.exe"
-            VALUE "ProductName", "AccountSwitcher"
+            VALUE "ProductName", "AccountSwitcher Lite"
             VALUE "ProductVersion", "{version}"
         END
     END

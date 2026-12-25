@@ -52,7 +52,7 @@ function Invoke-ReleaseBuild {
         $flag = "--remap-path-prefix=$([IO.Path]::GetFullPath($from).TrimEnd('\'))=$($maps[$from])"
         '"' + $flag.Replace('\', '\\').Replace('"', '\"') + '"'
     }
-    $config = Join-Path $project 'target\release-paths.toml'
+    $config = Join-Path $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $project 'target' }) 'release-paths.toml'
     New-Item -ItemType Directory -Force (Split-Path $config) | Out-Null
     [IO.File]::WriteAllText($config, "[target.x86_64-pc-windows-msvc]`nrustflags = [$($flags -join ', ')]`n")
     cargo build --release --bin accountswitcher --config $config

@@ -63,6 +63,29 @@ const TIERS: &[&str] = &[
     "Radiant",
 ];
 
+/// The acts before Ascendant was added (the closed beta to Episode 4 Act 3), whose tiers from 21 up
+/// (Immortal 1 to Radiant) are three lower than today's. No more can be added to these.
+const ACTS_BEFORE_ASCENDANT: &[&str] = &[
+    "0df5adb9-4dcb-6899-1306-3e9860661dd3",
+    "3f61c772-4560-cd3f-5d3f-a7ab5abda6b3",
+    "0530b9c4-4980-f2ee-df5d-09864cd00542",
+    "46ea6166-4573-1128-9cea-60a15640059b",
+    "97b6e739-44cc-ffa7-49ad-398ba502ceb0",
+    "ab57ef51-4e59-da91-cc8d-51a5a2b9b8ff",
+    "52e9749a-429b-7060-99fe-4595426a0cf7",
+    "2a27e5d2-4d30-c9e2-b15a-93b8909a442c",
+    "4cb622e1-4244-6da3-7276-8daaf1c01be2",
+    "a16955a5-4ad0-f761-5e9e-389df1c892fb",
+    "573f53ac-41a5-3a7d-d9ce-d6a6298e5704",
+    "d929bc38-4ab6-7da4-94f0-ee84f8ac141e",
+    "3e47230a-463c-a301-eb7d-67bb60357d4f",
+];
+
+/// A ranked tier's name; None for unranked or a tier this app doesn't know.
+fn tier_name(tier: u32) -> Option<&'static str> {
+    TIERS.get(tier as usize).copied().filter(|n| tier > 0 && !n.is_empty())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rank {
     /// Riot's tier number; 0 is unranked.
@@ -98,10 +121,28 @@ pub struct Badge {
     pub spoken: Option<String>,
 }
 
-impl Rank {
-    pub fn badge(&self) -> Badge {
-        Badge { icon: (self.tier > 0).then_some(self.tier), label: self.rr_label(), spoken: self.spoken() }
+/// What a row shows of a VALORANT rank and the highest tier ever held: "45 RR \u{00B7} Peak Dia 1", heard
+/// as "Gold 2, 45 RR, peak Diamond 1". None when neither was read.
+pub fn valorant_badge(rank: Option<Rank>, peak: Option<u32>) -> Option<Badge> {
+    if rank.is_none() && peak.is_none() {
+        return None;
     }
+    let tier = rank.map_or(0, |r| r.tier);
+    // A rank read since the peak was may be higher.
+    let peak = peak.and_then(|p| tier_name(p.max(tier)));
+    let short = peak.map(|n| {
+        let n = n.replace("Platinum", "Plat").replace("Diamond", "Dia");
+        format!("Peak {}", n.replace("Ascendant", "Asc").replace("Immortal", "Imm"))
+    });
+    let join = |parts: [Option<String>; 2], by: &str| {
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(by))
+    };
+    Some(Badge {
+        icon: (tier > 0).then_some(tier),
+        label: join([rank.and_then(|r| r.rr_label()), short], " \u{00B7} "),
+        spoken: join([rank.and_then(|r| r.spoken()), peak.map(|n| format!("peak {n}"))], ", "),
+    })
 }
 
 /// League of Legends' and TFT's tiers, as the League client names them (0 is unranked).
@@ -240,6 +281,18 @@ pub fn save_league(nickname: &str, record: &LeagueRecord) {
     prefs::set_string_in(LEAGUE_KEY, &nickname.to_lowercase(), &record.text());
 }
 
+/// The registry subkey holding the highest VALORANT tier each account ever held, named like `KEY`'s.
+const PEAK_KEY: &str = "Peaks";
+
+/// The saved peak tier of `nickname`.
+pub fn load_peak(nickname: &str) -> Option<u32> {
+    prefs::get_string_in(PEAK_KEY, &nickname.to_lowercase())?.parse().ok().filter(|t| tier_name(*t).is_some())
+}
+
+pub fn save_peak(nickname: &str, tier: u32) {
+    prefs::set_string_in(PEAK_KEY, &nickname.to_lowercase(), &tier.to_string());
+}
+
 /// What is kept about one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -248,8 +301,8 @@ pub struct Record {
     pub rank: Option<Rank>,
 }
 
-/// A player id as Riot writes them: 36 characters of hex digits and dashes.
-fn plain_puuid(s: &str) -> bool {
+/// A player or skin id as Riot writes them: 36 characters of hex digits and dashes.
+pub(crate) fn plain_id(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
@@ -265,7 +318,7 @@ impl Record {
 
     fn parse(text: &str) -> Option<Record> {
         let mut parts = text.split(' ');
-        let puuid = parts.next().filter(|p| plain_puuid(p))?.to_ascii_lowercase();
+        let puuid = parts.next().filter(|p| plain_id(p))?.to_ascii_lowercase();
         let shard = parts.next().filter(|s| SHARDS.contains(s))?.to_string();
         let rank = match (parts.next(), parts.next()) {
             (Some(t), Some(r)) => Some(Rank { tier: t.parse().ok()?, rr: r.parse().ok()? }),
@@ -289,6 +342,7 @@ pub fn save(nickname: &str, record: &Record) {
 pub fn forget(nickname: &str) {
     prefs::delete_in(KEY, &nickname.to_lowercase());
     prefs::delete_in(LEAGUE_KEY, &nickname.to_lowercase());
+    prefs::delete_in(PEAK_KEY, &nickname.to_lowercase());
 }
 
 /// Moves `old`'s records to `new` (the account was renamed, or its player id went to `new`).
@@ -296,13 +350,16 @@ pub fn rename(old: &str, new: &str) {
     if old.to_lowercase() == new.to_lowercase() {
         return;
     }
-    let (record, league) = (load(old), load_league(old));
+    let (record, league, peak) = (load(old), load_league(old), load_peak(old));
     forget(new);
     if let Some(r) = record {
         save(new, &r);
     }
     if let Some(l) = league {
         save_league(new, &l);
+    }
+    if let Some(p) = peak {
+        save_peak(new, p);
     }
     forget(old);
 }
@@ -507,7 +564,7 @@ impl SignedIn {
         let field = |k: &str| tokens.get(k)?.str().filter(|v| !v.is_empty()).map(|v| Hidden(v.to_string()));
         let (access, entitlement) = (field("accessToken")?, field("token")?);
         let puuid =
-            tokens.get("subject").and_then(json::Value::str).filter(|p| plain_puuid(p)).map(str::to_ascii_lowercase);
+            tokens.get("subject").and_then(json::Value::str).filter(|p| plain_id(p)).map(str::to_ascii_lowercase);
         scrub(tokens);
         let puuid = puuid?;
         let region = local.get(session, "/riotclient/region-locale");
@@ -549,8 +606,25 @@ impl SignedIn {
         self.username.as_deref().is_none_or(|u| u.eq_ignore_ascii_case(username.trim()))
     }
 
+    /// Whether VALORANT's version is known, without which Riot's hosts don't answer.
+    pub fn reads_valorant(&self) -> bool {
+        self.headers.is_some()
+    }
+
     /// GET `path` from Riot's `kind` host (`pd` or `shared`) for `shard`.
     fn riot(&self, session: &http::Session, kind: &str, shard: &str, path: &str) -> Option<json::Value> {
+        parse(self.ask(session, kind, shard, path, None)?)
+    }
+
+    /// As `riot`, with the answer as it came; given a JSON `body`, a POST.
+    fn ask(
+        &self,
+        session: &http::Session,
+        kind: &str,
+        shard: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Option<http::Response> {
         let headers = self.headers.as_ref()?;
         if !SHARDS.contains(&shard) || !["pd", "shared"].contains(&kind) {
             return None;
@@ -560,8 +634,54 @@ impl SignedIn {
             Some(port) => ("127.0.0.1".to_string(), port, Tls::Plain),
             None => (host, 443, Tls::Checked),
         };
-        let r = http::Request { host: &host, port, path, headers: &headers.0, tls, limit: MAX_ANSWER };
-        parse(session.get(&r).ok()?)
+        let mut r = http::Request { host: &host, port, path, headers: &headers.0, tls, limit: MAX_ANSWER };
+        let Some(body) = body else { return session.get(&r).ok() };
+        let headers = joined(&[&headers.0, "Content-Type: application/json\r\n"]);
+        r.headers = &headers.0;
+        session.post(&r, body).ok()
+    }
+
+    /// What this player's shop offers now. Reading it is a POST of nothing; on a host that doesn't
+    /// know that yet, the older GET.
+    pub fn storefront(&self, session: &http::Session) -> Option<json::Value> {
+        let path = format!("/store/v3/storefront/{}", self.puuid);
+        let answer = self.ask(session, "pd", &self.shard, &path, Some("{}"))?;
+        if [404, 405].contains(&answer.status) {
+            return self.riot(session, "pd", &self.shard, &format!("/store/v2/storefront/{}", self.puuid));
+        }
+        parse(answer)
+    }
+
+    /// This player's balances.
+    pub fn wallet(&self, session: &http::Session) -> Option<json::Value> {
+        self.riot(session, "pd", &self.shard, &format!("/store/v1/wallet/{}", self.puuid))
+    }
+
+    /// The highest tier the player `puuid` on `shard` won a ranked game at or ended an act on, as
+    /// tiers are numbered today. None when never ranked, or when Riot doesn't answer.
+    pub fn peak_of(&self, session: &http::Session, puuid: &str, shard: &str) -> Option<u32> {
+        if !plain_id(puuid) {
+            return None;
+        }
+        let mmr = self.riot(session, "pd", shard, &format!("/mmr/v1/players/{puuid}"))?;
+        let acts = mmr.get("QueueSkills")?.get("competitive")?.get("SeasonalInfoBySeasonID")?;
+        let json::Value::Object(acts) = acts else { return None };
+        let tiers = acts.iter().flat_map(|(act, info)| {
+            let old = ACTS_BEFORE_ASCENDANT.iter().any(|a| a.eq_ignore_ascii_case(act));
+            let ended = info.get("CompetitiveTier").and_then(json::Value::u64);
+            let won: Vec<u64> = match info.get("WinsByTier") {
+                Some(json::Value::Object(wins)) => {
+                    wins.iter().filter(|(_, n)| n.u64() > Some(0)).filter_map(|(t, _)| t.parse().ok()).collect()
+                }
+                _ => Vec::new(),
+            };
+            won.into_iter().chain(ended).filter_map(move |t| {
+                let t = u32::try_from(t).ok()?;
+                let t = if old && t >= 21 { t + 3 } else { t };
+                tier_name(t).map(|_| t)
+            })
+        });
+        tiers.max()
     }
 
     /// The id of the act being played now on this player's shard.
@@ -577,7 +697,7 @@ impl SignedIn {
     /// The rank of the player `puuid` on `shard`: their latest competitive match's, or unranked
     /// when that match was in an earlier act than `act`.
     pub fn rank_of(&self, session: &http::Session, puuid: &str, shard: &str, act: Option<&str>) -> Option<Rank> {
-        if !plain_puuid(puuid) {
+        if !plain_id(puuid) {
             return None;
         }
         let path = format!("/mmr/v1/players/{puuid}/competitiveupdates?startIndex=0&endIndex=10&queue=competitive");
@@ -609,7 +729,7 @@ impl LeagueIn {
     fn now(session: &http::Session) -> Option<LeagueIn> {
         let local = Local::league()?;
         let me = local.get(session, "/lol-summoner/v1/current-summoner")?;
-        let puuid = me.get("puuid")?.str().filter(|p| plain_puuid(p))?.to_ascii_lowercase();
+        let puuid = me.get("puuid")?.str().filter(|p| plain_id(p))?.to_ascii_lowercase();
         let place = local.get(session, "/riotclient/region-locale")?;
         let region = place.get("region")?.str()?.to_ascii_uppercase();
         plain_region(&region).then_some(LeagueIn { local, puuid, region })
@@ -618,7 +738,7 @@ impl LeagueIn {
     /// The Solo/Duo and TFT ranks of the player `puuid` (on this client's region). A queue the
     /// answer leaves out was never played: unranked.
     fn ranks_of(&self, session: &http::Session, puuid: &str) -> Option<(Ladder, Ladder)> {
-        if !plain_puuid(puuid) {
+        if !plain_id(puuid) {
             return None;
         }
         let stats = self.local.get(session, &format!("/lol-ranked/v1/ranked-stats/{puuid}"))?;
@@ -648,6 +768,8 @@ pub struct Found {
     pub shard: String,
     /// None when Riot didn't answer.
     pub rank: Option<Rank>,
+    /// The highest tier ever held; None when never ranked or Riot didn't answer.
+    pub peak: Option<u32>,
 }
 
 /// What one look at the Riot Client found.
@@ -704,17 +826,14 @@ pub fn read(
     }
     let act = me.current_act(&riot);
     let act = act.as_deref();
-    let signed_in =
-        Found { puuid: me.puuid.clone(), shard: me.shard.clone(), rank: me.rank_of(&riot, &me.puuid, &me.shard, act) };
-    let others = known
-        .iter()
-        .filter(|k| k.puuid != me.puuid)
-        .map(|k| Found {
-            puuid: k.puuid.clone(),
-            shard: k.shard.clone(),
-            rank: me.rank_of(&riot, &k.puuid, &k.shard, act),
-        })
-        .collect();
+    let look = |puuid: &str, shard: &str| Found {
+        puuid: puuid.to_string(),
+        shard: shard.to_string(),
+        rank: me.rank_of(&riot, puuid, shard, act),
+        peak: me.peak_of(&riot, puuid, shard),
+    };
+    let signed_in = look(&me.puuid, &me.shard);
+    let others = known.iter().filter(|k| k.puuid != me.puuid).map(|k| look(&k.puuid, &k.shard)).collect();
     // After a switch, the League client signs in a while after the Riot Client: wait for it to
     // hold the same player.
     let league = match league_wait.is_zero() {

@@ -48,6 +48,60 @@ struct Icons {
     wic: Option<IWICImagingFactory>,
     rt: Option<ID2D1RenderTarget>,
     made: Vec<(u32, u32, ID2D1Bitmap)>,
+    /// The shop's pictures: skin id, and the pixel size of the box each was fitted to.
+    pictures: Vec<(String, (u32, u32), ID2D1Bitmap)>,
+}
+
+/// The most pictures kept made: a daily shop and a Night Market, at two display scales.
+const MAX_PICTURES: usize = 20;
+
+impl Icons {
+    /// Forgets what was made for another target.
+    fn for_target(&mut self, rt: &ID2D1RenderTarget) {
+        if self.rt.as_ref() != Some(rt) {
+            self.made.clear();
+            self.pictures.clear();
+            self.rt = Some(rt.clone());
+        }
+    }
+
+    /// `png` for the current target, scaled once to what `size` makes of its own size, so it stays
+    /// sharp at any display scaling. Needs COM.
+    fn decode(&mut self, png: &[u8], size: impl FnOnce(u32, u32) -> (u32, u32)) -> Option<ID2D1Bitmap> {
+        unsafe {
+            if self.wic.is_none() {
+                self.wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            let wic = self.wic.as_ref()?;
+            let stream = wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(png).ok()?;
+            let frame = wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?
+                .GetFrame(0)
+                .ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+                return None;
+            }
+            let (w, h) = size(w, h);
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+            let pbgra = wic.CreateFormatConverter().ok()?;
+            pbgra
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            self.rt.as_ref()?.CreateBitmapFromWicBitmap(&pbgra, None).ok()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -371,43 +425,31 @@ impl Gfx {
     fn rank_icon(&self, rt: &ID2D1RenderTarget, tier: u32, px: u32) -> Option<ID2D1Bitmap> {
         let png = rank_png(tier)?;
         let mut icons = self.icons.borrow_mut();
-        if icons.rt.as_ref() != Some(rt) {
-            icons.made.clear();
-            icons.rt = Some(rt.clone());
-        }
+        icons.for_target(rt);
         if let Some((.., b)) = icons.made.iter().find(|(t, p, _)| *t == tier && *p == px) {
             return Some(b.clone());
         }
-        unsafe {
-            if icons.wic.is_none() {
-                icons.wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
-            }
-            let wic = icons.wic.as_ref()?;
-            let stream = wic.CreateStream().ok()?;
-            stream.InitializeFromMemory(png).ok()?;
-            let frame = wic
-                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-                .ok()?
-                .GetFrame(0)
-                .ok()?;
-            // Scaled once to the exact size, so it stays sharp at any display scaling.
-            let scaler = wic.CreateBitmapScaler().ok()?;
-            scaler.Initialize(&frame, px, px, WICBitmapInterpolationModeHighQualityCubic).ok()?;
-            let pbgra = wic.CreateFormatConverter().ok()?;
-            pbgra
-                .Initialize(
-                    &scaler,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .ok()?;
-            let bitmap = rt.CreateBitmapFromWicBitmap(&pbgra, None).ok()?;
-            icons.made.push((tier, px, bitmap.clone()));
-            Some(bitmap)
+        let bitmap = icons.decode(png, |_, _| (px, px))?;
+        icons.made.push((tier, px, bitmap.clone()));
+        Some(bitmap)
+    }
+
+    /// The PNG `png` of skin `id`, as large as fits a box of `fit` pixels, made for `rt`. Needs COM.
+    fn picture(&self, rt: &ID2D1RenderTarget, id: &str, png: &[u8], fit: (u32, u32)) -> Option<ID2D1Bitmap> {
+        let mut icons = self.icons.borrow_mut();
+        icons.for_target(rt);
+        if let Some((.., b)) = icons.pictures.iter().find(|(i, f, _)| i == id && *f == fit) {
+            return Some(b.clone());
         }
+        let bitmap = icons.decode(png, |w, h| {
+            let k = (fit.0 as f32 / w as f32).min(fit.1 as f32 / h as f32);
+            (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+        })?;
+        if icons.pictures.len() >= MAX_PICTURES {
+            icons.pictures.remove(0);
+        }
+        icons.pictures.push((id.to_string(), fit, bitmap.clone()));
+        Some(bitmap)
     }
 
     /// Off-screen software target over a WIC bitmap (`--shots`, debug builds only). Needs COM.
@@ -777,6 +819,20 @@ impl<'a> Paint<'a> {
                 );
             }
         }
+    }
+
+    /// Skin `id`'s picture (a PNG), whole and centred in `r`.
+    pub fn picture(&self, id: &str, png: &[u8], r: D2D_RECT_F) {
+        let (mut dpi, mut _y) = (96.0, 96.0);
+        unsafe { self.rt.GetDpi(&mut dpi, &mut _y) };
+        let s = dpi / 96.0;
+        let px = |v: f32| (v * s).round().max(1.0) as u32;
+        let Some(b) = self.g.picture(self.rt, id, png, (px(r.right - r.left), px(r.bottom - r.top))) else { return };
+        let size = unsafe { b.GetPixelSize() };
+        let (w, h) = (size.width as f32 / s, size.height as f32 / s);
+        let on_pixel = |v: f32| (v * s).round() / s;
+        let (x, y) = (on_pixel((r.left + r.right - w) / 2.0), on_pixel((r.top + r.bottom - h) / 2.0));
+        unsafe { self.rt.DrawBitmap(&b, Some(&rect(x, y, w, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
     /// The cycle glyph in a `size` square at (`x`, `y`), as the tray draws it.

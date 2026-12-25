@@ -1,7 +1,7 @@
 //! The notification-area icon: its glyph and tooltip, balloons, and moving it out of the overflow
 //! area on first run.
 
-use accountswitcher::{install, prefs, profile};
+use accountswitcher::{prefs, profile};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::*;
@@ -34,8 +34,8 @@ fn nid(app: &App) -> NOTIFYICONDATAW {
 
 fn tip(app: &App) -> String {
     match &app.ui.busy {
-        Some(n) => format!("AccountSwitcher \u{00B7} signing in to {n}\u{2026}"),
-        None => "AccountSwitcher".to_string(),
+        Some(n) => format!("AccountSwitcher Lite \u{00B7} signing in to {n}\u{2026}"),
+        None => "AccountSwitcher Lite".to_string(),
     }
 }
 
@@ -107,11 +107,11 @@ pub fn warn(app: &App, title: &str, text: &str) {
     }
 }
 
-/// Once per user, for the installed copy: show the icon on the taskbar rather than behind the
+/// Once per user: show the icon on the taskbar rather than behind the
 /// overflow arrow. The user can move it back in Windows' settings and it stays there.
 pub fn first_run_setup(main: HWND) {
     let real = profile::name().is_none();
-    if real && install::is_installed() && !prefs::get_bool(prefs::TRAY_PROMOTED, false) {
+    if real && !prefs::get_bool(prefs::TRAY_PROMOTED, false) {
         unsafe {
             SetTimer(Some(main), T_PROMOTE, 1500, None);
         }
